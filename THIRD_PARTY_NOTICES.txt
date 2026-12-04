@@ -1,0 +1,26 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+KEXE incorporates or distributes the following third-party open-source components:
+
+1. Wintun (wintun.dll)
+   Copyright (C) 2018-2021 WireGuard LLC. All Rights Reserved.
+   License: GNU General Public License v2.0 (GPLv2) / Prebuilt binary redistribution terms
+   Project: https://www.wintun.net/
+
+2. gVisor netstack (gvisor.dev/gvisor)
+   Copyright 2018 The gVisor Authors.
+   License: Apache License 2.0
+   Project: https://github.com/google/gvisor
+
+3. uTLS (github.com/refraction-networking/utls)
+   License: BSD 3-Clause License
+   Project: https://github.com/refraction-networking/utls
+
+4. go-webview2 (github.com/jchv/go-webview2)
+   License: MIT License
+   Project: https://github.com/jchv/go-webview2
+
+5. Go supplementary packages (golang.org/x/crypto, golang.org/x/sys)
+   Copyright The Go Authors.
+   License: BSD 3-Clause License
+   Project: https://pkg.go.dev/golang.org/x

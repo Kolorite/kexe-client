@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="__LANG__" data-theme="__THEME__">
+<head>
+  <meta charset="UTF-8">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="shell">
+  <nav class="nav">
+    <div class="nav-brand">
+      <div class="nav-brand-t">KEXE</div>
+      <div class="nav-brand-v">MASS 1.1 · v1.2.0</div>
+    </div>
+    <button class="nav-btn active" id="navMain" type="button"><span class="nav-ico">●</span><span data-i18n="nav_tunnel">Туннель</span></button>
+    <button class="nav-btn" id="navProf" type="button"><span class="nav-ico">≡</span><span data-i18n="nav_servers">Серверы</span></button>
+    <button class="nav-btn" id="navDeploy" type="button"><span class="nav-ico">+</span><span data-i18n="nav_deploy">Деплой</span></button>
+    <button class="nav-btn" id="navRoute" type="button"><span class="nav-ico">◈</span><span data-i18n="nav_shield">Щит</span></button>
+    <button class="nav-btn" id="navLogs" type="button"><span class="nav-ico">&gt;_</span><span data-i18n="nav_logs">Логи</span></button>
+    <div class="nav-foot">
+      CLIENT: KEXE v1.2.0<br>
+      PROTO: MASS 1.1<br>
+      TOSHUS-MESS · MC<br>
+      LVES+ · POLNUG
+    </div>
+  </nav>
+
+  <main class="main">
+    <div class="topbar">
+      <div class="brand-row">
+        <div class="top-title">KEXE</div>
+        <div class="top-proto">MASS 1.1</div>
+      </div>
+      <div class="top-right">
+        <div class="seg">
+          <button id="modeTun" type="button">TUN</button>
+          <button id="modeSocks" type="button">SOCKS</button>
+        </div>
+        <button class="top-icon-btn" id="navInfo" type="button" data-i18n-title="title_info">INFO</button>
+        <button class="top-icon-btn" id="navSettings" type="button" data-i18n-title="title_settings">
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="uac-bar" id="uacBar">
+      <span data-i18n="uac_msg">Для режима TUN нужны права Администратора</span>
+      <button class="btn btn-sm btn-primary" id="btnElevate" type="button" data-i18n="uac_btn">От Админа</button>
+    </div>
+
+    <section class="view show" id="viewMain">
+      <div class="hero-zone">
+        <button class="power-btn" id="btnToggle" type="button">
+          <svg class="power-border" viewBox="0 0 124 124"><rect x="1" y="1" width="122" height="122" rx="4" ry="4"/></svg>
+          <svg class="power-ico" viewBox="0 0 24 24"><path d="M12 2v10M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>
+          <span id="powerTxt">СТАРТ</span>
+        </button>
+        <div>
+          <div class="st-title" id="stTitle">Отключено</div>
+          <div class="st-meta" id="stMeta">Трафик идёт напрямую</div>
+        </div>
+        <div class="st-err" id="stErr"></div>
+      </div>
+
+      <div class="metrics">
+        <div class="metric"><div class="m-lbl">RTT</div><div class="m-val" id="mPing">—</div></div>
+        <div class="metric"><div class="m-lbl" data-i18n="m_pairs">Пары</div><div class="m-val" id="mPool">0/2</div></div>
+        <div class="metric"><div class="m-lbl">MASS</div><div class="m-val" id="mTun">0</div></div>
+        <div class="metric"><div class="m-lbl" data-i18n="m_direct">Прямо</div><div class="m-val" id="mByp">0</div></div>
+      </div>
+
+      <div class="srv-strip">
+        <div class="sec-head">
+          <div class="sec-title" data-i18n="active_node">Активный узел</div>
+        </div>
+        <select id="quickProf"></select>
+        <div class="kv">
+          <div class="kv-k" data-i18n="kv_server">Сервер</div><div class="kv-v" id="kvSrv">—</div>
+          <div class="kv-k" data-i18n="kv_mirror">Зеркало</div><div class="kv-v" id="kvSni">—</div>
+          <div class="kv-k" data-i18n="kv_shield">Защита</div><div class="kv-v" id="kvVesus">—</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="viewProf">
+      <div class="pad">
+        <div class="subview show" id="profListView">
+          <div style="display:flex; gap:6px;">
+            <input id="impUri" data-i18n-placeholder="ph_import" placeholder="Вставить ключ mass://...">
+            <button class="btn" id="btnImport" type="button" data-i18n="btn_import">Импорт</button>
+          </div>
+
+          <div class="sec-head">
+            <div class="sec-title" data-i18n="avail_servers">Доступные серверы</div>
+            <button class="btn btn-sm btn-primary" id="btnNewProf" type="button" data-i18n="btn_add">+ Добавить</button>
+          </div>
+
+          <div class="srv-list" id="profList"></div>
+        </div>
+
+        <div class="subview" id="profDetailView">
+          <div class="detail-top">
+            <div style="display:flex; align-items:center; gap:8px;">
+              <button class="btn btn-sm" id="btnProfBack" type="button" data-i18n="btn_back">← Назад</button>
+              <div class="sec-title" id="edTitle">Параметры сервера</div>
+            </div>
+            <button class="btn btn-sm btn-danger" id="btnDelProf" type="button" data-i18n="btn_delete">Удалить</button>
+          </div>
+
+          <div class="detail-actions" id="profQuickActions">
+            <button class="btn btn-sm" id="btnSetActive" type="button">Выбрать активным</button>
+            <button class="btn btn-sm" id="btnExportProf" type="button" data-i18n="btn_copy_key">Копировать mass://</button>
+          </div>
+
+          <input type="hidden" id="edId">
+          <div class="row-2">
+            <div><label data-i18n="lbl_name">Название</label><input id="edName" data-i18n-placeholder="ph_name" placeholder="Мой сервер"></div>
+            <div><label data-i18n="lbl_ip_port">IP и порт</label><input id="edServer" placeholder="1.2.3.4:443"></div>
+          </div>
+          <div class="row-2">
+            <div><label data-i18n="lbl_backup_ports">Запасные порты</label><input id="edExtraPorts" placeholder="8443, 2053"></div>
+            <div><label data-i18n="lbl_fp">uTLS отпечаток</label>
+              <select id="edFp">
+                <option value="firefox" data-i18n="fp_firefox">Firefox (рекомендуется)</option>
+                <option value="chrome">Chrome</option>
+                <option value="random">Random</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label data-i18n="lbl_mirrors">Зеркала MESS (через запятую)</label>
+            <input id="edSni">
+          </div>
+          <div class="field">
+            <label data-i18n="lbl_secret">Секретный ключ TOSHUS-MESS</label>
+            <div class="secret-wrap">
+              <input id="edSecret" type="password">
+              <button class="btn btn-sm" id="btnToggleSecret" type="button">Показать</button>
+            </div>
+          </div>
+          <div class="switch-row" style="border-bottom:none; margin-bottom:2px; padding:4px 0;">
+            <span style="font-size:12px;" data-i18n="lbl_pacing">Шейпинг пауз между пакетами (Pacing)</span>
+            <input id="edPacing" type="checkbox">
+          </div>
+          <button class="btn btn-primary btn-full" id="btnSaveProf" type="button" data-i18n="btn_save_prof">Сохранить изменения</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="viewDeploy">
+      <div class="pad">
+        <div>
+          <div class="sec-head" style="margin-bottom:10px;">
+            <div class="sec-title" data-i18n="dp_title">Установка MASS Server 1.1 на VDS</div>
+          </div>
+          <div class="row-2">
+            <div><label data-i18n="dp_host">SSH IP сервера</label><input id="dpHost" placeholder="123.45.67.89"></div>
+            <div><label data-i18n="dp_port">SSH порт</label><input id="dpPort" value="22"></div>
+          </div>
+          <div class="row-2">
+            <div><label data-i18n="dp_user">Логин</label><input id="dpUser" value="root"></div>
+            <div><label data-i18n="dp_pass">Пароль root</label><input id="dpPass" type="password" data-i18n-placeholder="ph_dp_pass" placeholder="Пароль от VPS"></div>
+          </div>
+          <div class="row-2">
+            <div><label data-i18n="dp_bind">Bind IP (если 2-й IP)</label><input id="dpBindIp" data-i18n-placeholder="ph_dp_bind" placeholder="Пусто = все IP"></div>
+            <div><label data-i18n="dp_listen">Порт (0 = авто 443 + доп.)</label><input id="dpListen" type="number" value="0"></div>
+          </div>
+          <div class="row-2">
+            <div><label data-i18n="dp_domain">Домен (пусто = по IP)</label><input id="dpDomain" data-i18n-placeholder="ph_dp_domain" placeholder="Не требуется"></div>
+            <div><label data-i18n="dp_mirror">Зеркало MESS</label><input id="dpFallback" value="auto" placeholder="auto"></div>
+          </div>
+          <button class="btn btn-primary btn-full" id="btnDeploy" type="button" data-i18n="btn_deploy">Установить MASS Server 1.1</button>
+        </div>
+
+        <div class="console" id="dpConsole" data-i18n="dp_ready">Готов к установке MASS 1.1. Сервер подберёт резервные порты и пул зеркал, а при обновлении сохранит текущий ключ.</div>
+      </div>
+    </section>
+
+    <section class="view" id="viewRoute">
+      <div class="pad">
+        <div>
+          <div class="sec-head" style="margin-bottom:8px;">
+            <div class="sec-title" data-i18n="rt_title">Маршрутизация LVES+ и POLNUG</div>
+            <button class="btn btn-sm" id="btnClearCache" type="button" data-i18n="btn_clear_cache">Сброс кэша</button>
+          </div>
+
+          <div class="theme-row" style="margin-bottom:10px; padding:9px 10px;">
+            <div>
+              <div style="font-weight:600; font-size:12px;" data-i18n="rt_preset_title">Региональный пресет</div>
+              <div style="font-size:10.5px; color:var(--muted); margin-top:2px;" data-i18n="rt_preset_sub">Автовыбор по языку ОС или импорт файла</div>
+            </div>
+            <div style="display:flex; gap:5px; align-items:center;">
+              <select id="cfgPreset" class="setting-select" style="min-width:104px;">
+                <option value="ru" data-i18n="preset_ru">Россия (RU)</option>
+                <option value="global" data-i18n="preset_global">Global</option>
+                <option value="custom" data-i18n="preset_custom">Свой</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px; margin-bottom:10px;">
+            <button class="btn btn-sm" id="btnImportRoute" type="button" data-i18n="btn_imp_route">Импорт файла (.json)</button>
+            <button class="btn btn-sm" id="btnExportRoute" type="button" data-i18n="btn_exp_route">Экспорт файла (.json)</button>
+            <input type="file" id="routeFileInput" accept=".json,application/json" style="display:none;">
+          </div>
+
+          <div class="switch-row">
+            <div>
+              <div style="font-weight:600;" data-i18n="rt_lves_title">LVES+ (пробник доступности)</div>
+              <div style="font-size:11px; color:var(--muted); margin-top:2px;" data-i18n="rt_lves_desc">Живые сайты идут мимо VDS, заблокированные - в MASS. Выкл = всё вне Direct сразу в MASS.</div>
+            </div>
+            <input id="cfgLvesPlus" type="checkbox">
+          </div>
+          <div class="field">
+            <label data-i18n="rt_doh">Резервный DoH (через запятую)</label>
+            <input id="cfgDoh">
+          </div>
+          <div class="field">
+            <label data-i18n="rt_direct">Всегда напрямую - POLNUG Direct</label>
+            <textarea id="cfgDirect"></textarea>
+          </div>
+          <div class="field">
+            <label data-i18n="rt_vpn">Всегда в туннель - POLNUG MASS</label>
+            <textarea id="cfgVpn"></textarea>
+          </div>
+          <button class="btn btn-primary btn-full" id="btnSaveSettings" type="button" data-i18n="btn_apply_rules">Применить правила</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="viewLogs">
+      <div class="pad">
+        <div class="sec-head">
+          <div class="sec-title" data-i18n="logs_title">Журнал событий</div>
+          <div style="display:flex; gap:6px;">
+            <button class="btn btn-sm" id="btnCopyLogs" type="button" data-i18n="btn_copy">Копировать</button>
+            <button class="btn btn-sm" id="btnClearLogs" type="button" data-i18n="btn_clear">Очистить</button>
+          </div>
+        </div>
+        <div class="console" id="logBox"></div>
+      </div>
+    </section>
+
+    <section class="view" id="viewInfo">
+      <div class="pad">
+        <div class="sec-head">
+          <div class="sec-title" data-i18n="info_title">Спецификация · KEXE / MASS 1.1</div>
+        </div>
+
+        <div class="spec-list">
+          <div class="spec-item core">
+            <div class="spec-head">
+              <span class="spec-code">MASS 1.1</span>
+              <span class="spec-en">Multiplexed Adaptive Stealth Stream</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_mass"></div>
+          </div>
+
+          <div class="spec-item core">
+            <div class="spec-head">
+              <span class="spec-code">KEXE</span>
+              <span class="spec-en">Kernel-level Encrypted eXchange Engine</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_kexe"></div>
+          </div>
+
+          <div class="spec-item">
+            <div class="spec-head">
+              <span class="spec-code">TOSHUS + MESS</span>
+              <span class="spec-en">Mirrored External Server Shim</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_toshus"></div>
+          </div>
+
+          <div class="spec-item">
+            <div class="spec-head">
+              <span class="spec-code">VESUS + MC</span>
+              <span class="spec-en">Variable Entropy Shield &amp; Mutual Cover</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_vesus"></div>
+          </div>
+
+          <div class="spec-item">
+            <div class="spec-head">
+              <span class="spec-code">LVES + SK</span>
+              <span class="spec-en">Local Validated Sinkhole &amp; Split-DNS</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_lves"></div>
+          </div>
+
+          <div class="spec-item">
+            <div class="spec-head">
+              <span class="spec-code">LVES+</span>
+              <span class="spec-en">Deep Anti-16KB Probing</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_lves_plus"></div>
+          </div>
+
+          <div class="spec-item">
+            <div class="spec-head">
+              <span class="spec-code">POLNUG</span>
+              <span class="spec-en">Policy-Oriented Local Gateway</span>
+            </div>
+            <div class="spec-desc" data-i18n="spec_polnug"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="view" id="viewSettings">
+      <div class="pad">
+        <div class="sec-head">
+          <div class="sec-title" data-i18n="set_title">Настройки KEXE</div>
+        </div>
+
+        <div class="theme-row">
+          <div>
+            <div style="font-weight:600; color:var(--text-strong);" data-i18n="set_lang_title">Язык / Language</div>
+            <div style="font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:2px;" data-i18n="set_lang_sub">Автоопределение по языку Windows</div>
+          </div>
+          <select id="cfgLang" class="setting-select">
+            <option value="ru">Русский</option>
+            <option value="en">English</option>
+          </select>
+        </div>
+
+        <div class="theme-row">
+          <div>
+            <div style="font-weight:600; color:var(--text-strong);" data-i18n="set_theme_title">Тема интерфейса</div>
+            <div id="themeLabel" style="font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:2px;">Ночная тема</div>
+          </div>
+          <label class="sq-switch" data-i18n-title="set_theme_title">
+            <input type="checkbox" id="cfgLightTheme">
+            <span class="sq-track"><span class="sq-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="theme-row">
+          <div>
+            <div style="font-weight:600; color:var(--text-strong);" data-i18n="set_notify_title">Уведомления Windows</div>
+            <div id="notifyLabel" style="font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:2px;" data-i18n="set_notify_on">Показывать статус подключения</div>
+          </div>
+          <label class="sq-switch" data-i18n-title="set_notify_title">
+            <input type="checkbox" id="cfgNotify" checked>
+            <span class="sq-track"><span class="sq-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="theme-row">
+          <div>
+            <div style="font-weight:600; color:var(--text-strong);" data-i18n="set_autostart_title">Автозапуск с Windows</div>
+            <div id="autostartLabel" style="font-family:var(--mono); font-size:11px; color:var(--muted); margin-top:2px;" data-i18n="set_autostart_off">Выключен</div>
+          </div>
+          <label class="sq-switch" data-i18n-title="set_autostart_title">
+            <input type="checkbox" id="cfgAutoStart">
+            <span class="sq-track"><span class="sq-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="sec-head" style="margin-top:4px;">
+          <div class="sec-title" data-i18n="set_versions">Версии компонентов</div>
+        </div>
+
+        <div class="ver-table" id="verTable">
+          <div class="ver-row"><span class="ver-k" data-i18n="ver_kexe">Клиент KEXE (K.exe)</span><span class="ver-v" id="vKexe">—</span></div>
+          <div class="ver-row"><span class="ver-k" data-i18n="ver_mass">Протокол MASS</span><span class="ver-v" id="vMass">—</span></div>
+          <div class="ver-row"><span class="ver-k">MASSPROTO (Split)</span><span class="ver-v" id="vSplit">—</span></div>
+          <div class="ver-row"><span class="ver-k">TOSHUS / MESS</span><span class="ver-v" id="vToshus">—</span></div>
+          <div class="ver-row"><span class="ver-k">VESUS / MC</span><span class="ver-v" id="vVesus">—</span></div>
+          <div class="ver-row"><span class="ver-k">LVES / SK</span><span class="ver-v" id="vLves">—</span></div>
+          <div class="ver-row"><span class="ver-k">POLNUG</span><span class="ver-v" id="vPolnug">—</span></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>window.__KEXE_TOKEN__ = "__API_TOKEN__"; window.__KEXE_LANG__ = "__LANG__";</script>
+<script src="/app.js"></script>
+</body>
+</html>

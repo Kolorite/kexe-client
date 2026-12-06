@@ -15,7 +15,7 @@ var (
 	winUDPDialer = &net.Dialer{Timeout: 5 * time.Second}
 )
 
-func initOutboundDialers(_ string) {
+func initOutboundDialers(_, _ string) {
 	if idx, ip, err := tunengine.FindPhysicalInterface(); err == nil {
 		winTCPDialer = tunengine.NewBoundDialer(idx, ip, 10*time.Second)
 		winUDPDialer = tunengine.NewBoundUDPDialer(idx, ip, 5*time.Second)
@@ -24,7 +24,7 @@ func initOutboundDialers(_ string) {
 }
 
 func dialOutboundTCP(addr string) (net.Conn, error) {
-	return winTCPDialer.Dial("tcp", addr)
+	return winTCPDialer.Dial("tcp4", addr)
 }
 
 func dialOutboundUDP(addr string) (net.Conn, error) {

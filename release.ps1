@@ -66,5 +66,5 @@ foreach ($f in @("KEXE-Setup-x64.exe", "KEXE-Portable-x64.zip")) {
 [System.IO.File]::WriteAllText((Join-Path $distDir "SHA256SUMS.txt"), ($lines -join "`n") + "`n", $utf8NoBom)
 
 Write-Host ""
-Write-Host "RELEASE v1.2.0 READY in $distDir :" -ForegroundColor Green
+Write-Host "RELEASE v1.3.0 READY in $distDir :" -ForegroundColor Green
 Get-ChildItem $distDir | Format-Table Name, @{N="Size (MB)";E={[math]::Round($_.Length/1MB,2)}} -AutoSize

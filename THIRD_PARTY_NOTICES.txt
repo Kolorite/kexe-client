@@ -24,3 +24,6 @@ KEXE incorporates or distributes the following third-party open-source component
    Copyright The Go Authors.
    License: BSD 3-Clause License
    Project: https://pkg.go.dev/golang.org/x
+
+- golang.org/x/mobile (gomobile) — BSD-3-Clause
+- AndroidX & Kotlin Standard Library — Apache-2.0

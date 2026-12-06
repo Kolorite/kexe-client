@@ -23,6 +23,7 @@ type Request struct {
 	Domain     string `json:"domain"`
 	Fallback   string `json:"fallback"`
 	ListenPort int    `json:"listen_port"`
+	OutIPMode  string `json:"out_ip_mode"`
 	Lang       string `json:"lang,omitempty"`
 }
 
@@ -151,24 +152,33 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 
 	_, _ = runCmd(cl, "systemctl stop mass-server 2>/dev/null || true")
 
+	portCandidates := []int{443, 8443, 2053, 2083, 2087, 2096, 8444}
 	listenPort := req.ListenPort
 	if listenPort <= 0 || listenPort > 65535 {
 		logFn(tr(lang, "[2/6] Проверяю свободные TCP порты (443 + запасные для мультипорта)...", "[2/6] Checking free TCP ports (443 + multi-port backups)..."))
-		if isPortBusy(cl, bindIP, 443) {
-			listenPort = 8443
-			logFn(tr(lang, "Порт 443/tcp занят -> основной порт 8443", "Port 443/tcp is busy -> using primary port 8443"))
-		} else {
-			listenPort = 443
-			logFn(tr(lang, "Порт 443/tcp свободен -> основной порт 443", "Port 443/tcp is free -> using primary port 443"))
+		listenPort = 0
+		for _, cand := range portCandidates {
+			if !isPortBusy(cl, bindIP, cand) {
+				listenPort = cand
+				break
+			}
+			logFn(fmt.Sprintf(tr(lang, "Порт %d/tcp занят -> пробую следующий", "Port %d/tcp is busy -> trying next"), cand))
 		}
+		if listenPort == 0 {
+			return nil, errors.New(tr(lang, "все стандартные порты (443, 8443, 2053, 2083, 2087, 2096, 8444) заняты — укажи свободный порт вручную", "all default ports are busy — specify a free port manually"))
+		}
+		logFn(fmt.Sprintf(tr(lang, "Выбран свободный основной порт %d/tcp", "Selected free primary port %d/tcp"), listenPort))
 	} else {
-		logFn(fmt.Sprintf(tr(lang, "[2/6] Использую выбранный основной порт %d/tcp", "[2/6] Using selected primary port %d/tcp"), listenPort))
+		logFn(fmt.Sprintf(tr(lang, "[2/6] Проверяю выбранный основной порт %d/tcp...", "[2/6] Checking selected primary port %d/tcp..."), listenPort))
+		if isPortBusy(cl, bindIP, listenPort) {
+			return nil, fmt.Errorf(tr(lang, "порт %d/tcp уже занят другим процессом на сервере", "port %d/tcp is already in use on the server"), listenPort)
+		}
 	}
 
 	// Pick up to 2 free backup ports for MASS 1.1 multi-port.
 	var extraPortNums []int
 	var extraPortStrs []string
-	for _, cand := range []int{8443, 2053, 2083} {
+	for _, cand := range []int{8443, 2053, 2083, 2087, 2096, 8444} {
 		if cand == listenPort {
 			continue
 		}
@@ -250,7 +260,22 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 		secret = hex.EncodeToString(rawSec[:])
 	}
 
-	execLine := fmt.Sprintf(`/usr/local/bin/mass-server -listen %s -secret "%s" -fallback "%s" -mirrors "%s"`, listenAddr, secret, fallback, mirrorsArg)
+		outIPMode := strings.ToLower(strings.TrimSpace(req.OutIPMode))
+	switch outIPMode {
+	case "only4", "auto", "prefer4":
+	default:
+		outIPMode = "prefer4"
+	}
+	if outIPMode == "only4" && bindIP == "" {
+		hasV4, _ := runCmd(cl, "ip -4 route get 1.1.1.1 >/dev/null 2>&1 && echo ok || true")
+		if hasV4 != "ok" {
+			logFn(tr(lang, "На VDS не найден IPv4-маршрут -> переключаю режим на Авто (IPv4+IPv6)", "No IPv4 route found on VPS -> switching outbound mode to Auto (IPv4+IPv6)"))
+			outIPMode = "auto"
+		}
+	}
+	logFn(tr(lang, "Режим исходящего IP сервера: ", "Server outbound IP mode: ") + outIPMode)
+
+	execLine := fmt.Sprintf(`/usr/local/bin/mass-server -listen %s -secret "%s" -fallback "%s" -mirrors "%s" -out-ip "%s"`, listenAddr, secret, fallback, mirrorsArg, outIPMode)
 	if extraPortsArg != "" {
 		execLine += fmt.Sprintf(` -extra-ports "%s"`, extraPortsArg)
 	}
@@ -276,6 +301,10 @@ WantedBy=multi-user.target
 		return nil, fmt.Errorf("%s: %v", tr(lang, "ошибка записи systemd", "failed to write systemd unit"), err)
 	}
 	if out, err := runCmd(cl, "systemctl daemon-reload && systemctl enable --now mass-server && sleep 1 && systemctl is-active mass-server"); err != nil {
+		jlog, _ := runCmd(cl, "journalctl -u mass-server -n 6 --no-pager -o cat 2>/dev/null || true")
+		if jlog != "" {
+			return nil, fmt.Errorf("%s: %v (%s) | %s", tr(lang, "служба не запустилась", "service failed to start"), err, out, jlog)
+		}
 		return nil, fmt.Errorf("%s: %v (%s)", tr(lang, "служба не запустилась", "service failed to start"), err, out)
 	}
 
@@ -296,4 +325,52 @@ WantedBy=multi-user.target
 		Secret:     secret,
 		Port:       listenPort,
 	}, nil
+}
+
+func Uninstall(req Request, logFn func(string)) error {
+	lang := req.Lang
+	if lang != "ru" {
+		lang = "en"
+	}
+	host := strings.TrimSpace(req.Host)
+	if host == "" {
+		return errors.New(tr(lang, "укажи IP или адрес сервера", "enter server IP or host"))
+	}
+	sshPort := strings.TrimSpace(req.SSHPort)
+	if sshPort == "" {
+		sshPort = "22"
+	}
+	user := strings.TrimSpace(req.User)
+	if user == "" {
+		user = "root"
+	}
+
+	logFn(tr(lang, "[1/3] Подключение по SSH к ", "[1/3] Connecting via SSH to ") + net.JoinHostPort(host, sshPort) + "...")
+	cfg := &ssh.ClientConfig{
+		User:            user,
+		Auth:            []ssh.AuthMethod{ssh.Password(req.Password)},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         12 * time.Second,
+	}
+	cl, err := ssh.Dial("tcp", net.JoinHostPort(host, sshPort), cfg)
+	if err != nil {
+		return fmt.Errorf("%s: %v", tr(lang, "SSH ошибка", "SSH error"), err)
+	}
+	defer cl.Close()
+
+	uid, _ := runCmd(cl, "id -u")
+	if uid != "0" {
+		return errors.New(tr(lang, "для удаления нужен вход под root", "root privileges are required"))
+	}
+
+	logFn(tr(lang, "[2/3] Останавливаю службу mass-server и освобождаю порты...", "[2/3] Stopping mass-server service and freeing ports..."))
+	_, _ = runCmd(cl, "systemctl stop mass-server 2>/dev/null || true")
+	_, _ = runCmd(cl, "systemctl disable mass-server 2>/dev/null || true")
+
+	logFn(tr(lang, "[3/3] Удаляю бинарник и конфиг systemd...", "[3/3] Removing binary and systemd unit..."))
+	_, _ = runCmd(cl, "rm -f /etc/systemd/system/mass-server.service /usr/local/bin/mass-server /etc/sysctl.d/99-mass-bbr.conf")
+	_, _ = runCmd(cl, "systemctl daemon-reload && systemctl reset-failed 2>/dev/null || true")
+
+	logFn(tr(lang, "ГОТОВО! MASS Server полностью удалён с VDS, все порты свободны.", "DONE! MASS Server removed from VPS, all ports are free."))
+	return nil
 }

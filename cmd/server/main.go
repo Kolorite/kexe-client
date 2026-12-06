@@ -14,7 +14,7 @@ import (
 	"kexe-client/pkg/vesus"
 )
 
-const Version = "1.1.0"
+const Version = "1.1.1"
 
 func main() {
 	listenAddr := flag.String("listen", ":8443", "Основной адрес прослушивания (на VPS лучше :443)")
@@ -22,13 +22,14 @@ func main() {
 	secret := flag.String("secret", "change-me-secret", "Секретный ключ доступа")
 	fallbackAddr := flag.String("fallback", "www.microsoft.com:443", "Зеркало по умолчанию для MESS")
 	mirrorsFlag := flag.String("mirrors", "dl.google.com,www.microsoft.com,www.yahoo.com,www.amd.com,www.asus.com,www.apple.com,www.samsung.com", "Белый список зеркал MESS (через запятую)")
+	outIPMode := flag.String("out-ip", "prefer4", "Режим исходящего IP: prefer4, only4, auto")
 	_ = flag.String("sni", "www.microsoft.com", "Совместимость")
 	_ = flag.String("cert", "", "Не требуется в режиме MESS")
 	_ = flag.String("key", "", "Не требуется в режиме MESS")
 	_ = flag.Bool("fallback-tls", true, "Совместимость")
 	flag.Parse()
 
-	initOutboundDialers(*listenAddr)
+	initOutboundDialers(*listenAddr, *outIPMode)
 
 	allowedMirrors := toshus.BuildMirrorMap(*fallbackAddr, strings.Split(*mirrorsFlag, ","))
 	matcher := massproto.NewPairMatcher()
@@ -68,8 +69,8 @@ func main() {
 		go serveListener(eln)
 	}
 
-	log.Printf("[MASS Server v%s] %s | TOSHUS-%s (default=%s, mirrors=%d) | VESUS %s | Split v%s",
-		Version, strings.Join(activeAddrs, ", "), toshus.Version, *fallbackAddr, len(allowedMirrors), vesus.Version, massproto.Version)
+	log.Printf("[MASS Server v%s] %s | TOSHUS-%s (default=%s, mirrors=%d) | VESUS %s | Split v%s | OutIP=%s",
+		Version, strings.Join(activeAddrs, ", "), toshus.Version, *fallbackAddr, len(allowedMirrors), vesus.Version, massproto.Version, *outIPMode)
 
 	serveListener(mainLn)
 }

@@ -93,7 +93,7 @@ func hasWebView2Runtime() bool {
 }
 
 // ensureWebView2 alerts the user on legacy Windows 10 builds missing WebView2 Runtime.
-func ensureWebView2() bool {
+func ensureWebView2(tr func(ru, en string) string) bool {
 	if hasWebView2Runtime() {
 		return true
 	}

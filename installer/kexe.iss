@@ -1,5 +1,5 @@
-#define MyAppName "KEXE"
-#define MyAppVersion "1.2.0"
+﻿#define MyAppName "KEXE"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "MASS Project"
 #define MyAppExeName "K.exe"
 

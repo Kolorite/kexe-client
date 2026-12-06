@@ -2,6 +2,7 @@ package polnug
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -14,7 +15,27 @@ import (
 	"kexe-client/pkg/lves"
 )
 
-const Version = "1.0.4"
+const Version = "1.0.6"
+
+// Shared multi-tenant CDNs must never be zone-collapsed by LVES+.
+var sharedCDNDomains = map[string]bool{
+	"cloudfront.net":        true,
+	"akamaized.net":         true,
+	"akamaihd.net":          true,
+	"fastly.net":            true,
+	"cloudflare.net":        true,
+	"amazonaws.com":         true,
+	"googleapis.com":        true,
+	"googleusercontent.com": true,
+	"azureedge.net":         true,
+	"edgesuite.net":         true,
+	"github.io":             true,
+	"githubusercontent.com": true,
+	"pages.dev":             true,
+	"workers.dev":           true,
+	"vercel.app":            true,
+	"netlify.app":           true,
+}
 
 type cacheEntry struct {
 	direct    bool
@@ -37,17 +58,21 @@ type Router struct {
 	onLog        LogCallback
 	mu           sync.RWMutex
 	cache        map[string]cacheEntry
+	zoneBlocks   map[string]int
+	zoneCache    map[string]time.Time
 	inflight     map[string]*inflightCall
 }
 
 func NewRouter(dns *lves.Resolver, forceDirect, forceVPN []string, lvesPlus bool) *Router {
 	return &Router{
 		dns:          dns,
-		directDialer: &net.Dialer{Timeout: 1800 * time.Millisecond},
+		directDialer: &net.Dialer{Timeout: 1500 * time.Millisecond},
 		forceDirect:  forceDirect,
 		forceVPN:     forceVPN,
 		lvesPlus:     lvesPlus,
 		cache:        make(map[string]cacheEntry),
+		zoneBlocks:   make(map[string]int),
+		zoneCache:    make(map[string]time.Time),
 		inflight:     make(map[string]*inflightCall),
 	}
 }
@@ -57,7 +82,7 @@ func (r *Router) SetDirectDialer(d *net.Dialer) {
 	if d != nil {
 		r.directDialer = d
 	} else {
-		r.directDialer = &net.Dialer{Timeout: 1800 * time.Millisecond}
+		r.directDialer = &net.Dialer{Timeout: 1500 * time.Millisecond}
 	}
 	r.mu.Unlock()
 }
@@ -74,12 +99,16 @@ func (r *Router) UpdateRules(forceDirect, forceVPN []string, lvesPlus bool) {
 	r.forceVPN = forceVPN
 	r.lvesPlus = lvesPlus
 	r.cache = make(map[string]cacheEntry)
+	r.zoneBlocks = make(map[string]int)
+	r.zoneCache = make(map[string]time.Time)
 	r.mu.Unlock()
 }
 
 func (r *Router) ClearCache() {
 	r.mu.Lock()
 	r.cache = make(map[string]cacheEntry)
+	r.zoneBlocks = make(map[string]int)
+	r.zoneCache = make(map[string]time.Time)
 	r.mu.Unlock()
 	if r.dns != nil {
 		r.dns.ClearCache()
@@ -103,6 +132,31 @@ func matchList(host string, list []string) bool {
 		}
 	}
 	return false
+}
+
+func extractZoneBase(host string) string {
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	parts := strings.Split(host, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	tld := parts[len(parts)-1]
+	sld := parts[len(parts)-2]
+	var base string
+	if len(tld) == 2 && len(sld) <= 3 {
+		if len(parts) < 4 {
+			return ""
+		}
+		base = parts[len(parts)-3] + "." + sld + "." + tld
+	} else {
+		base = sld + "." + tld
+	}
+	if sharedCDNDomains[base] {
+		return ""
+	}
+	return base
 }
 
 func (r *Router) emit(target, reason string, direct bool) {
@@ -202,17 +256,31 @@ func (r *Router) Decide(target string) (bool, string) {
 		return false, "DEFAULT_MASS"
 	}
 
-	// Fast-path cache lookup.
+	zoneBase := ""
+	if port == "443" {
+		zoneBase = extractZoneBase(host)
+	}
+
+	// Fast-path cache and zone-block lookup.
+	now := time.Now()
 	r.mu.RLock()
 	ent, ok := r.cache[cacheKey]
+	zoneExp, hasZone := time.Time{}, false
+	if zoneBase != "" {
+		zoneExp, hasZone = r.zoneCache[zoneBase]
+	}
 	r.mu.RUnlock()
-	if ok && time.Now().Before(ent.expiresAt) {
+	if ok && now.Before(ent.expiresAt) {
 		if ent.direct {
 			r.emit(cacheKey, "LVES+ CACHE", true)
 			return true, "LVES+ CACHE"
 		}
 		r.emit(cacheKey, "LVES+ CACHE", false)
 		return false, "LVES+ CACHE"
+	}
+	if hasZone && now.Before(zoneExp) {
+		r.emit(cacheKey, "LVES+ ZONE", false)
+		return false, "LVES+ ZONE"
 	}
 
 	// Coalesce concurrent probes for the same target.
@@ -225,6 +293,13 @@ func (r *Router) Decide(target string) (bool, string) {
 		}
 		r.emit(cacheKey, "LVES+ CACHE", false)
 		return false, "LVES+ CACHE"
+	}
+	if zoneBase != "" {
+		if zexp, ok := r.zoneCache[zoneBase]; ok && time.Now().Before(zexp) {
+			r.mu.Unlock()
+			r.emit(cacheKey, "LVES+ ZONE", false)
+			return false, "LVES+ ZONE"
+		}
 	}
 	if call, waiting := r.inflight[cacheKey]; waiting {
 		r.mu.Unlock()
@@ -257,6 +332,12 @@ func (r *Router) Decide(target string) (bool, string) {
 	r.cache[cacheKey] = cacheEntry{
 		direct:    direct,
 		expiresAt: time.Now().Add(4 * time.Hour),
+	}
+	if !direct && zoneBase != "" {
+		r.zoneBlocks[zoneBase]++
+		if r.zoneBlocks[zoneBase] >= 2 {
+			r.zoneCache[zoneBase] = time.Now().Add(4 * time.Hour)
+		}
 	}
 	call.direct = direct
 	delete(r.inflight, cacheKey)
@@ -314,8 +395,11 @@ func (r *Router) probeTargetDeep(host, port string) bool {
 	dialer := r.directDialer
 	r.mu.RUnlock()
 
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+
 	if port != "443" {
-		conn, err := dialer.Dial("tcp4", net.JoinHostPort(dialHost, port))
+		conn, err := dialer.DialContext(ctx, "tcp4", net.JoinHostPort(dialHost, port))
 		if err != nil {
 			return false
 		}
@@ -324,16 +408,20 @@ func (r *Router) probeTargetDeep(host, port string) bool {
 	}
 
 	// Skip certificate verification so custom/local CA sites are not misclassified as blocked.
-	conn, err := tls.DialWithDialer(dialer, "tcp4", net.JoinHostPort(dialHost, port), &tls.Config{
-		ServerName:         host,
-		InsecureSkipVerify: true,
-	})
+	tlsDialer := &tls.Dialer{
+		NetDialer: dialer,
+		Config: &tls.Config{
+			ServerName:         host,
+			InsecureSkipVerify: true,
+		},
+	}
+	conn, err := tlsDialer.DialContext(ctx, "tcp4", net.JoinHostPort(dialHost, port))
 	if err != nil {
 		return false
 	}
 	defer conn.Close()
 
-	_ = conn.SetDeadline(time.Now().Add(2800 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(2200 * time.Millisecond))
 
 	req := fmt.Sprintf(
 		"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
@@ -374,7 +462,6 @@ func (r *Router) probeTargetDeep(host, port string) bool {
 				if statusCode == 204 || statusCode == 304 {
 					return true
 				}
-				// Complete short response (e.g. 302/404) confirms reachability.
 				if hasContentLen && contentLen <= 20480 && bodyLen >= contentLen {
 					return true
 				}
@@ -390,12 +477,12 @@ func (r *Router) probeTargetDeep(host, port string) bool {
 			return parsedHdr && len(acc) > 32
 		}
 		if readErr != nil {
-			// Timeout (16 KB throttle) or RST indicates filtering.
 			return false
 		}
 	}
 	return parsedHdr
 }
+
 func (r *Router) IsForceDirect(host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	r.mu.RLock()

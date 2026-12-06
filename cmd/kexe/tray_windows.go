@@ -8,6 +8,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"kexe-client/pkg/kexecore"
 )
 
 const (
@@ -118,6 +119,7 @@ var (
 	allowQuit           atomic.Bool
 	trayOnToggle        func()
 	trayOnExit          func()
+	trayApp             *kexecore.App
 	trayWndProcCB       uintptr
 )
 
@@ -128,8 +130,10 @@ func ensureSingleInstance(windowTitle string) bool {
 		return true
 	}
 	h, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
-	if h != 0 && callErr == windows.ERROR_ALREADY_EXISTS {
-		_ = windows.CloseHandle(windows.Handle(h))
+	if (h != 0 && callErr == windows.ERROR_ALREADY_EXISTS) || (h == 0 && callErr == windows.ERROR_ACCESS_DENIED) {
+		if h != 0 {
+			_ = windows.CloseHandle(windows.Handle(h))
+		}
 		if titlePtr, terr := syscall.UTF16PtrFromString(windowTitle); terr == nil {
 			if hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr))); hwnd != 0 {
 				procPostMessageW.Call(hwnd, wmShowApp, 0, 0)
@@ -179,7 +183,9 @@ func loadResourceIcon(name string, cx, cy uintptr) uintptr {
 	return h
 }
 
-func initTray(hwnd uintptr, darkMode bool, onToggle func(), onExit func()) {
+func initTray(hwnd uintptr, app *kexecore.App, onToggle func(), onExit func()) {
+	trayApp = app
+	darkMode := app.Theme() != "light"
 	trayHwnd = hwnd
 	trayOnToggle = onToggle
 	trayOnExit = onExit
@@ -225,7 +231,7 @@ func initTray(hwnd uintptr, darkMode bool, onToggle func(), onExit func()) {
 	nid.uFlags = nifMessage | nifIcon | nifTip
 	nid.uCallbackMessage = wmTray
 	nid.hIcon = hTrayIcon
-	tip, _ := syscall.UTF16FromString("KEXE - MASS " + ProtocolVersion)
+	tip, _ := syscall.UTF16FromString("KEXE - MASS " + kexecore.ProtocolVersion)
 	copy(nid.szTip[:len(nid.szTip)-1], tip)
 
 	r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
@@ -290,13 +296,13 @@ func showTrayContextMenu(hwnd uintptr) {
 	}
 	defer procDestroyMenu.Call(hMenu)
 
-	sOpen, _ := syscall.UTF16PtrFromString(tr("Открыть KEXE", "Open KEXE"))
-	toggleLabel := tr("Подключить MASS", "Connect MASS")
-	if vpnActive.Load() {
-		toggleLabel = tr("Отключить MASS", "Disconnect MASS")
+	sOpen, _ := syscall.UTF16PtrFromString(trayApp.Tr("Открыть KEXE", "Open KEXE"))
+	toggleLabel := trayApp.Tr("Подключить MASS", "Connect MASS")
+	if trayApp.IsActive() {
+		toggleLabel = trayApp.Tr("Отключить MASS", "Disconnect MASS")
 	}
 	sToggle, _ := syscall.UTF16PtrFromString(toggleLabel)
-	sExit, _ := syscall.UTF16PtrFromString(tr("Выход", "Exit"))
+	sExit, _ := syscall.UTF16PtrFromString(trayApp.Tr("Выход", "Exit"))
 
 	procAppendMenuW.Call(hMenu, mfString, idMenuOpen, uintptr(unsafe.Pointer(sOpen)))
 	procAppendMenuW.Call(hMenu, mfString, idMenuToggle, uintptr(unsafe.Pointer(sToggle)))
@@ -339,7 +345,7 @@ func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
 	case wmEndSession:
 		if wParam != 0 {
 			allowQuit.Store(true)
-			disconnectMASS()
+			trayApp.Disconnect()
 			removeTrayIcon()
 		}
 		return 0

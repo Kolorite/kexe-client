@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	Version     = "1.0.6-SK"
+	Version     = "1.0.7-SK"
 	maxDNSCache = 4096
 	maxIPMap    = 8192
 )

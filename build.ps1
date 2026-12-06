@@ -12,10 +12,10 @@ if ($LASTEXITCODE -ne 0) { throw "go test failed" }
 
 if (-not $SkipServer) {
     Write-Host "[2/4] Building embedded mass-server (linux/amd64)..." -ForegroundColor Cyan
-    New-Item -ItemType Directory -Force -Path "$root\cmd\kexe\serverbin" | Out-Null
+    New-Item -ItemType Directory -Force -Path "$root\pkg\kexecore\serverbin" | Out-Null
     $env:GOOS = "linux"
     $env:GOARCH = "amd64"
-    go build -ldflags="-s -w" -o "$root\cmd\kexe\serverbin\mass-server-linux" .\cmd\server
+    go build -ldflags="-s -w" -o "$root\pkg\kexecore\serverbin\mass-server-linux" .\cmd\server
     $rc = $LASTEXITCODE
     Remove-Item Env:\GOOS -ErrorAction SilentlyContinue
     Remove-Item Env:\GOARCH -ErrorAction SilentlyContinue

@@ -49,7 +49,7 @@ if (-not $SkipServer) {
 }
 
 if (-not $SkipAar) {
-    Write-Host "[3/4] Building kexecore.aar (android/arm64)..." -ForegroundColor Cyan
+    Write-Host "[3/4] Building kexecore.aar (android/arm64,android/arm)..." -ForegroundColor Cyan
     Write-Host "      NDK: $env:ANDROID_NDK_HOME" -ForegroundColor DarkGray
     if (-not $env:ANDROID_NDK_HOME) { throw "Android NDK not found under $env:ANDROID_HOME\ndk" }
     New-Item -ItemType Directory -Force -Path "$root\android\app\libs" | Out-Null
@@ -58,7 +58,7 @@ if (-not $SkipAar) {
     if (-not $env:GOGC) { $env:GOGC = "30" }
     if (-not $env:GOMAXPROCS) { $env:GOMAXPROCS = "2" }
     $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
-    gomobile bind -v -target=android/arm64 -androidapi 24 -ldflags="-s -w" -o "$root\android\app\libs\kexecore.aar" .\pkg\mobile
+    gomobile bind -v "-target=android/arm64,android/arm" -androidapi 24 -ldflags="-s -w" -o "$root\android\app\libs\kexecore.aar" .\pkg\mobile
     $rc = $LASTEXITCODE
     $ErrorActionPreference = $prev
     Remove-Item Env:\CGO_ENABLED -ErrorAction SilentlyContinue
@@ -81,12 +81,27 @@ if ($Release) {
     if (-not (Test-Path $src)) {
         $src = "$root\android\app\build\outputs\apk\release\app-release-unsigned.apk"
     }
-    $dst = "$root\dist\KEXE-Android-arm64.apk"
+    $dst = "$root\dist\KEXE-Android.apk"
 } else {
     $src = "$root\android\app\build\outputs\apk\debug\app-debug.apk"
     $dst = "$root\dist\KEXE-Android-debug.apk"
 }
 Copy-Item -Force $src $dst
+
+if ($Release) {
+    $utf8NoBom = New-Object System.Text.UTF8Encoding $false
+    $sumLines = @()
+    foreach ($rf in @("KEXE-Setup-x64.exe", "KEXE-Portable-x64.zip", "KEXE-Android.apk")) {
+        $fp = Join-Path "$root\dist" $rf
+        if (Test-Path $fp) {
+            $h = (Get-FileHash -Path $fp -Algorithm SHA256).Hash.ToLower()
+            $sumLines += "$h  $rf"
+        }
+    }
+    if ($sumLines.Count -gt 0) {
+        [System.IO.File]::WriteAllText((Join-Path "$root\dist" "SHA256SUMS.txt"), ($sumLines -join "`n") + "`n", $utf8NoBom)
+    }
+}
 
 $info = Get-Item $dst
 Write-Host ("Done: {0} ({1:N2} MB)" -f $dst, ($info.Length / 1MB)) -ForegroundColor Green

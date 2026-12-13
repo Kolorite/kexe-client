@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -34,6 +35,17 @@ type Result struct {
 	SNI        string
 	Secret     string
 	Port       int
+}
+
+type remoteServerConfig struct {
+	Listen       string `json:"listen"`
+	ExtraPorts   string `json:"extra_ports,omitempty"`
+	Secret       string `json:"secret"`
+	Fallback     string `json:"fallback"`
+	Mirrors      string `json:"mirrors"`
+	OutIP        string `json:"out_ip"`
+	LogLevel     string `json:"log_level"`
+	AllowPrivate bool   `json:"allow_private"`
 }
 
 func tr(lang, ru, en string) string {
@@ -147,8 +159,13 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 		return nil, errors.New(tr(lang, "для установки нужен вход под root", "root privileges are required for deployment"))
 	}
 
-	existingSecret, _ := runCmd(cl, `sed -n 's/.*-secret "\([^"]*\)".*/\1/p' /etc/systemd/system/mass-server.service 2>/dev/null | head -n 1`)
+	// Preserve existing secret from v2 config.json OR legacy v1 systemd ExecStart.
+	existingSecret, _ := runCmd(cl, `sed -n 's/.*"secret"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' /etc/mass-server/config.json 2>/dev/null | head -n 1`)
 	existingSecret = strings.TrimSpace(existingSecret)
+	if existingSecret == "" {
+		existingSecret, _ = runCmd(cl, `sed -n 's/.*-secret "\([^"]*\)".*/\1/p' /etc/systemd/system/mass-server.service 2>/dev/null | head -n 1`)
+		existingSecret = strings.TrimSpace(existingSecret)
+	}
 
 	_, _ = runCmd(cl, "systemctl stop mass-server 2>/dev/null || true")
 
@@ -175,7 +192,6 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 		}
 	}
 
-	// Pick up to 2 free backup ports for MASS 1.1 multi-port.
 	var extraPortNums []int
 	var extraPortStrs []string
 	for _, cand := range []int{8443, 2053, 2083, 2087, 2096, 8444} {
@@ -201,24 +217,43 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 		logFn(tr(lang, "Привязка строго к адресу ", "Binding strictly to ") + listenAddr)
 	}
 
-	logFn(fmt.Sprintf(tr(lang, "[3/6] Заливаю mass-server v1.1.0 (%.1f МБ)...", "[3/6] Uploading mass-server v1.1.0 (%.1f MB)..."), float64(len(serverBinary))/(1024*1024)))
+	logFn(fmt.Sprintf(tr(lang, "[3/6] Заливаю mass-server v2.5.0 (%.1f МБ)...", "[3/6] Uploading mass-server v2.5.0 (%.1f MB)..."), float64(len(serverBinary))/(1024*1024)))
 	if err := uploadFile(cl, serverBinary, "/usr/local/bin/mass-server", "755"); err != nil {
 		return nil, fmt.Errorf("%s: %v", tr(lang, "ошибка загрузки бинарника", "binary upload failed"), err)
 	}
 
-	logFn(tr(lang, "[4/6] Включаю TCP BBR и открываю порты в фаерволе...", "[4/6] Enabling TCP BBR and opening firewall ports..."))
-	bbrCfg := "net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\n"
-	_ = uploadFile(cl, []byte(bbrCfg), "/etc/sysctl.d/99-mass-bbr.conf", "644")
+	logFn(tr(lang, "[4/6] Включаю TCP BBR, сетевой тюнинг ядра (до 150+ юзеров) и открываю порты...", "[4/6] Enabling TCP BBR, high-load kernel tuning, and firewall ports..."))
+	sysctlCfg := strings.Join([]string{
+		"net.core.default_qdisc = fq",
+		"net.ipv4.tcp_congestion_control = bbr",
+		"net.core.somaxconn = 65535",
+		"net.core.netdev_max_backlog = 65535",
+		"net.ipv4.tcp_max_syn_backlog = 65535",
+		"net.core.rmem_max = 16777216",
+		"net.core.wmem_max = 16777216",
+		"net.ipv4.udp_rmem_min = 16384",
+		"net.ipv4.udp_wmem_min = 16384",
+		"net.ipv4.tcp_rmem = 4096 87380 4194304",
+		"net.ipv4.tcp_wmem = 4096 65536 4194304",
+		"net.ipv4.ip_local_port_range = 1024 65535",
+		"net.ipv4.tcp_tw_reuse = 1",
+		"net.ipv4.tcp_slow_start_after_idle = 0",
+		"net.ipv4.tcp_mtu_probing = 1",
+		"",
+	}, "\n")
+	_ = uploadFile(cl, []byte(sysctlCfg), "/etc/sysctl.d/99-mass-bbr.conf", "644")
 	_, _ = runCmd(cl, "sysctl --system >/dev/null 2>&1 || true")
 
 	allPorts := append([]int{listenPort}, extraPortNums...)
 	for _, p := range allPorts {
 		if bindIP != "" {
-			_, _ = runCmd(cl, fmt.Sprintf("if command -v ufw >/dev/null 2>&1; then ufw allow to %s port %d proto tcp >/dev/null 2>&1 || true; fi", bindIP, p))
+			_, _ = runCmd(cl, fmt.Sprintf("if command -v ufw >/dev/null 2>&1; then ufw allow to %s port %d proto tcp >/dev/null 2>&1 || true; ufw allow to %s port %d proto udp >/dev/null 2>&1 || true; fi", bindIP, p, bindIP, p))
 		} else {
-			_, _ = runCmd(cl, fmt.Sprintf("if command -v ufw >/dev/null 2>&1; then ufw allow %d/tcp >/dev/null 2>&1 || true; fi", p))
+			_, _ = runCmd(cl, fmt.Sprintf("if command -v ufw >/dev/null 2>&1; then ufw allow %d/tcp >/dev/null 2>&1 || true; ufw allow %d/udp >/dev/null 2>&1 || true; fi", p, p))
 		}
+		_, _ = runCmd(cl, fmt.Sprintf("if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --permanent --add-port=%d/tcp >/dev/null 2>&1 || true; firewall-cmd --permanent --add-port=%d/udp >/dev/null 2>&1 || true; fi", p, p))
 	}
+	_, _ = runCmd(cl, "if command -v firewall-cmd >/dev/null 2>&1; then firewall-cmd --reload >/dev/null 2>&1 || true; fi")
 
 	var workingMirrors []string
 	if autoPickMirror {
@@ -260,7 +295,7 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 		secret = hex.EncodeToString(rawSec[:])
 	}
 
-		outIPMode := strings.ToLower(strings.TrimSpace(req.OutIPMode))
+	outIPMode := strings.ToLower(strings.TrimSpace(req.OutIPMode))
 	switch outIPMode {
 	case "only4", "auto", "prefer4":
 	default:
@@ -275,28 +310,45 @@ func Deploy(req Request, serverBinary []byte, logFn func(string)) (*Result, erro
 	}
 	logFn(tr(lang, "Режим исходящего IP сервера: ", "Server outbound IP mode: ") + outIPMode)
 
-	execLine := fmt.Sprintf(`/usr/local/bin/mass-server -listen %s -secret "%s" -fallback "%s" -mirrors "%s" -out-ip "%s"`, listenAddr, secret, fallback, mirrorsArg, outIPMode)
-	if extraPortsArg != "" {
-		execLine += fmt.Sprintf(` -extra-ports "%s"`, extraPortsArg)
+	srvCfg := remoteServerConfig{
+		Listen:       listenAddr,
+		ExtraPorts:   extraPortsArg,
+		Secret:       secret,
+		Fallback:     fallback,
+		Mirrors:      mirrorsArg,
+		OutIP:        outIPMode,
+		LogLevel:     "warn",
+		AllowPrivate: false,
+	}
+	cfgBytes, err := json.MarshalIndent(srvCfg, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	cfgBytes = append(cfgBytes, '\n')
+
+	_, _ = runCmd(cl, "mkdir -p /etc/mass-server && chmod 700 /etc/mass-server")
+	if err := uploadFile(cl, cfgBytes, "/etc/mass-server/config.json", "600"); err != nil {
+		return nil, fmt.Errorf("%s: %v", tr(lang, "ошибка записи /etc/mass-server/config.json", "failed to write /etc/mass-server/config.json"), err)
 	}
 
-	serviceUnit := fmt.Sprintf(`[Unit]
-Description=MASS VPN Server v1.1.0
+	serviceUnit := `[Unit]
+Description=MASS VPN Server v2.5.0
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=%s
+ExecStart=/usr/local/bin/mass-server -config /etc/mass-server/config.json
 Restart=always
 RestartSec=3
-LimitNOFILE=65535
+LimitNOFILE=1048576
+TasksMax=infinity
 
 [Install]
 WantedBy=multi-user.target
-`, execLine)
+`
 
-	logFn(tr(lang, "[6/6] Регистрирую службу systemd и запускаю MASS Server v1.1.0...", "[6/6] Registering systemd service and starting MASS Server v1.1.0..."))
+	logFn(tr(lang, "[6/6] Регистрирую службу systemd и запускаю MASS Server v2.5.0...", "[6/6] Registering systemd service and starting MASS Server v2.5.0..."))
 	if err := uploadFile(cl, []byte(serviceUnit), "/etc/systemd/system/mass-server.service", "644"); err != nil {
 		return nil, fmt.Errorf("%s: %v", tr(lang, "ошибка записи systemd", "failed to write systemd unit"), err)
 	}
@@ -315,7 +367,7 @@ WantedBy=multi-user.target
 	if domain != "" {
 		connectHost = domain
 	}
-	logFn(tr(lang, "ГОТОВО! MASS Server v1.1.0 активен на ", "DONE! MASS Server v1.1.0 is active on ") + fmt.Sprintf("%s:%d", connectHost, listenPort))
+	logFn(tr(lang, "ГОТОВО! MASS Server v2.5.0 активен на ", "DONE! MASS Server v2.5.0 is active on ") + fmt.Sprintf("%s:%d", connectHost, listenPort))
 
 	return &Result{
 		Name:       "MASS VPS (" + connectHost + ")",
@@ -367,8 +419,8 @@ func Uninstall(req Request, logFn func(string)) error {
 	_, _ = runCmd(cl, "systemctl stop mass-server 2>/dev/null || true")
 	_, _ = runCmd(cl, "systemctl disable mass-server 2>/dev/null || true")
 
-	logFn(tr(lang, "[3/3] Удаляю бинарник и конфиг systemd...", "[3/3] Removing binary and systemd unit..."))
-	_, _ = runCmd(cl, "rm -f /etc/systemd/system/mass-server.service /usr/local/bin/mass-server /etc/sysctl.d/99-mass-bbr.conf")
+	logFn(tr(lang, "[3/3] Удаляю бинарник, конфиг и службу systemd...", "[3/3] Removing binary, config, and systemd unit..."))
+	_, _ = runCmd(cl, "rm -rf /etc/mass-server /etc/systemd/system/mass-server.service /usr/local/bin/mass-server /etc/sysctl.d/99-mass-bbr.conf")
 	_, _ = runCmd(cl, "systemctl daemon-reload && systemctl reset-failed 2>/dev/null || true")
 
 	logFn(tr(lang, "ГОТОВО! MASS Server полностью удалён с VDS, все порты свободны.", "DONE! MASS Server removed from VPS, all ports are free."))

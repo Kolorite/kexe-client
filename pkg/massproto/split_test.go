@@ -10,19 +10,21 @@ import (
 )
 
 func TestPairHeaderRoundTrip(t *testing.T) {
-	var id [16]byte
-	_, _ = rand.Read(id[:])
+	for _, role := range []byte{RoleUplink, RoleDownlink, RoleDuplex} {
+		var id [16]byte
+		_, _ = rand.Read(id[:])
 
-	var buf bytes.Buffer
-	if err := WritePairHeader(&buf, RoleUplink, id); err != nil {
-		t.Fatalf("write header: %v", err)
-	}
-	role, gotID, err := ReadPairHeader(&buf)
-	if err != nil {
-		t.Fatalf("read header: %v", err)
-	}
-	if role != RoleUplink || gotID != id {
-		t.Fatalf("header mismatch: role=%d id=%x", role, gotID)
+		var buf bytes.Buffer
+		if err := WritePairHeader(&buf, role, id); err != nil {
+			t.Fatalf("write header: %v", err)
+		}
+		gotRole, gotID, err := ReadPairHeader(&buf)
+		if err != nil {
+			t.Fatalf("read header: %v", err)
+		}
+		if gotRole != role || gotID != id {
+			t.Fatalf("header mismatch: role=%d id=%x", gotRole, gotID)
+		}
 	}
 }
 
@@ -47,7 +49,55 @@ func TestPairMatcher(t *testing.T) {
 	}
 }
 
-func TestSplitSessionPingAndStream(t *testing.T) {
+func TestDuplexSessionPingAndLargeStream(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+
+	srvSess := NewDuplexSession(s, func(target string, stream net.Conn) {
+		defer stream.Close()
+		_, _ = io.Copy(stream, stream)
+	})
+	cliSess := NewDuplexSession(c, nil)
+	defer srvSess.Close()
+	defer cliSess.Close()
+
+	if !cliSess.IsDuplex() {
+		t.Fatal("expected duplex session")
+	}
+	if _, err := cliSess.Ping(2 * time.Second); err != nil {
+		t.Fatalf("duplex ping failed: %v", err)
+	}
+
+	st, err := cliSess.Open("echo.local:443")
+	if err != nil {
+		t.Fatalf("open stream: %v", err)
+	}
+	defer st.Close()
+
+	// Exceeds windowAckStep (256KB) to verify flow control + buffer release.
+	payload := make([]byte, 512*1024)
+	_, _ = rand.Read(payload)
+
+	writeErr := make(chan error, 1)
+	go func() {
+		_, werr := st.Write(payload)
+		writeErr <- werr
+	}()
+
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(st, got); err != nil {
+		t.Fatalf("read echo: %v", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("write echo: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("duplex stream echo payload mismatch")
+	}
+}
+
+func TestSplitSessionLegacyCompat(t *testing.T) {
 	cUp, sUp := net.Pipe()
 	cDown, sDown := net.Pipe()
 	defer cUp.Close()
@@ -91,5 +141,27 @@ func TestSplitSessionPingAndStream(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("stream echo payload mismatch")
+	}
+}
+
+func TestStreamReadBufOverflowClosesStream(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+
+	sess := NewDuplexSession(s, nil)
+	defer sess.Close()
+	go func() { _, _ = io.Copy(io.Discard, c) }()
+
+	st := newMassStream(sess, 99, false)
+	big := make([]byte, maxStreamReadBuf+1)
+	st.pushData(big)
+
+	st.rMu.Lock()
+	closed := st.closed
+	bufNil := st.rbuf == nil
+	st.rMu.Unlock()
+	if !closed || !bufNil {
+		t.Fatal("expected stream to force-close and release rbuf on overflow")
 	}
 }

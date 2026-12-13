@@ -97,7 +97,15 @@ func (e *Engine) pumpTunToStack() {
 	for {
 		n, err := e.tunFile.Read(buf)
 		if n > 0 {
-			e.gvisorCore.injectIPv4(buf[:n])
+			if (buf[0] >> 4) == 6 {
+				if rej := buildIPv6Reject(buf[:n]); len(rej) > 0 {
+					_, _ = e.tunFile.Write(rej)
+				}
+			} else if rej := buildIPv4QUICReject(buf[:n]); len(rej) > 0 {
+				_, _ = e.tunFile.Write(rej)
+			} else {
+				e.gvisorCore.injectIPv4(buf[:n])
+			}
 		}
 		if err != nil {
 			if e.ctx.Err() != nil {

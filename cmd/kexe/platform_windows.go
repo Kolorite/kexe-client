@@ -35,6 +35,12 @@ func (p *winPlatform) OnThemeChanged(dark bool)                { setTitleBarThem
 func (p *winPlatform) ShowNotification(title, msg string)      { showTrayNotification(title, msg) }
 func (p *winPlatform) AllowNotifications() bool                { return !allowQuit.Load() }
 func (p *winPlatform) OnVPNStateChanged(bool)                  {}
+func (p *winPlatform) ListInstalledApps() ([]kexecore.AppInfo, error) {
+	return []kexecore.AppInfo{}, nil
+}
+func (p *winPlatform) OpenURL(rawURL string) error {
+	return openExternalURL(rawURL)
+}
 
 func (p *winPlatform) OnQuit() {
 	if p.onQuit != nil {

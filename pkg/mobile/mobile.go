@@ -3,10 +3,12 @@
 package mobile
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,11 +19,15 @@ import (
 // PlatformBridge is implemented in Kotlin and passed to Start.
 type PlatformBridge interface {
 	ProtectSocket(fd int32) bool
-	StartVPN() (int32, error)
+	StartVPN(excludedAppsCSV string, splitMode string) (int32, error)
 	StopVPN()
 	CopyToClipboard(text string) error
 	SystemLang() string
 	OnVPNStateChanged(active bool)
+	ListInstalledApps() (string, error)
+	OpenURL(rawURL string) error
+	IsAutoStartEnabled() bool
+	SetAutoStart(enable bool) error
 }
 
 type androidPlatform struct {
@@ -43,17 +49,27 @@ func (p *androidPlatform) getBridge() PlatformBridge {
 	return b
 }
 
-func (p *androidPlatform) OS() string                 { return "android" }
-func (p *androidPlatform) DataDir() string            { return p.dataDir }
-func (p *androidPlatform) IsAdmin() bool              { return true }
-func (p *androidPlatform) RestartAsAdmin() error      { return errors.New("not applicable on Android") }
-func (p *androidPlatform) IsAutoStartEnabled() bool   { return false }
-func (p *androidPlatform) SetAutoStart(bool) error    { return nil }
-func (p *androidPlatform) SetSystemProxy(bool, string) {}
-func (p *androidPlatform) OnThemeChanged(bool)        {}
+func (p *androidPlatform) OS() string            { return "android" }
+func (p *androidPlatform) DataDir() string       { return p.dataDir }
+func (p *androidPlatform) IsAdmin() bool         { return true }
+func (p *androidPlatform) RestartAsAdmin() error { return errors.New("not applicable on Android") }
+func (p *androidPlatform) IsAutoStartEnabled() bool {
+	if b := p.getBridge(); b != nil {
+		return b.IsAutoStartEnabled()
+	}
+	return false
+}
+func (p *androidPlatform) SetAutoStart(enable bool) error {
+	if b := p.getBridge(); b != nil {
+		return b.SetAutoStart(enable)
+	}
+	return errors.New("android bridge unavailable")
+}
+func (p *androidPlatform) SetSystemProxy(bool, string)     {}
+func (p *androidPlatform) OnThemeChanged(bool)             {}
 func (p *androidPlatform) ShowNotification(string, string) {}
-func (p *androidPlatform) AllowNotifications() bool   { return false }
-func (p *androidPlatform) OnQuit()                    {}
+func (p *androidPlatform) AllowNotifications() bool        { return false }
+func (p *androidPlatform) OnQuit()                         {}
 
 func (p *androidPlatform) DetectSystemLang() string {
 	if b := p.getBridge(); b != nil {
@@ -77,6 +93,30 @@ func (p *androidPlatform) OnVPNStateChanged(active bool) {
 	}
 }
 
+func (p *androidPlatform) ListInstalledApps() ([]kexecore.AppInfo, error) {
+	b := p.getBridge()
+	if b == nil {
+		return nil, errors.New("android bridge unavailable")
+	}
+	raw, err := b.ListInstalledApps()
+	if err != nil {
+		return nil, err
+	}
+	var apps []kexecore.AppInfo
+	if err := json.Unmarshal([]byte(raw), &apps); err != nil {
+		return nil, err
+	}
+	return apps, nil
+}
+
+func (p *androidPlatform) OpenURL(rawURL string) error {
+	b := p.getBridge()
+	if b == nil {
+		return errors.New("android bridge unavailable")
+	}
+	return b.OpenURL(rawURL)
+}
+
 func (p *androidPlatform) PrepareTUN(serverAddr string) (*net.Dialer, *net.Dialer, net.IP, error) {
 	d := tunengine.NewProtectedDialer(func(fd int) bool {
 		if b := p.getBridge(); b != nil {
@@ -93,7 +133,7 @@ func (p *androidPlatform) StartTUN(cb kexecore.TunCallbacks) (kexecore.TunHandle
 	if b == nil {
 		return nil, "", errors.New("android VPN bridge unavailable")
 	}
-	fd, err := b.StartVPN()
+	fd, err := b.StartVPN(strings.Join(cb.ExcludedApps, ","), cb.AppSplitMode)
 	if err != nil {
 		return nil, "", err
 	}
@@ -152,6 +192,15 @@ func Disconnect() {
 	mobileMu.Unlock()
 	if app != nil {
 		app.Disconnect()
+	}
+}
+
+func OnNetworkChanged() {
+	mobileMu.Lock()
+	app := mobileApp
+	mobileMu.Unlock()
+	if app != nil {
+		app.OnNetworkChanged()
 	}
 }
 

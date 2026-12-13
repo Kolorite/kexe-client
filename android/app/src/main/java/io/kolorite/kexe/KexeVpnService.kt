@@ -6,8 +6,12 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
+import android.os.SystemClock
 import mobile.Mobile
 
 class KexeVpnService : VpnService() {
@@ -15,6 +19,8 @@ class KexeVpnService : VpnService() {
     companion object {
         const val ACTION_START = "io.kolorite.kexe.START_VPN"
         const val ACTION_STOP = "io.kolorite.kexe.STOP_VPN"
+        const val EXTRA_EXCLUDED_APPS = "io.kolorite.kexe.EXCLUDED_APPS"
+        const val EXTRA_APP_SPLIT_MODE = "io.kolorite.kexe.APP_SPLIT_MODE"
         private const val CHANNEL_ID = "kexe_vpn_channel"
         private const val NOTIF_ID = 1101
 
@@ -23,6 +29,12 @@ class KexeVpnService : VpnService() {
             private set
     }
 
+    private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private val netLock = Any()
+    private var currentDefaultNet: Network? = null
+    private var watcherStartedAt: Long = 0L
+    private var lastNetResetAt: Long = 0L
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
             stopTunnel()
@@ -30,11 +42,31 @@ class KexeVpnService : VpnService() {
         }
 
         ensureNotificationChannel()
+
+        // System Always-on VPN start (no ACTION_START extra from Go core)
+        if (intent?.action != ACTION_START) {
+            startForegroundCompat(buildNotification(false))
+            Thread {
+                try {
+                    KexeBridge.ensureStarted(applicationContext)
+                    if (!Mobile.isActive()) {
+                        Mobile.toggle()
+                    }
+                    if (!Mobile.isActive()) {
+                        stopTunnel()
+                    }
+                } catch (_: Throwable) {
+                    stopTunnel()
+                }
+            }.start()
+            return START_NOT_STICKY
+        }
+
         startForegroundCompat(buildNotification(true))
 
         try {
             val builder = Builder()
-                .setSession("KEXE MASS 1.1")
+                .setSession("KEXE MASS 2.5 Asymmetric")
                 .setMtu(1500)
                 .addAddress("10.88.0.2", 24)
                 .addRoute("0.0.0.0", 0)
@@ -46,9 +78,39 @@ class KexeVpnService : VpnService() {
             } catch (_: Throwable) {
             }
 
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (_: Throwable) {
+            val splitMode = intent.getStringExtra(EXTRA_APP_SPLIT_MODE) ?: "exclude"
+            val rawApps = intent.getStringExtra(EXTRA_EXCLUDED_APPS) ?: ""
+            val pkgs = rawApps.split(",")
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && it != packageName }
+                .distinct()
+
+            if (splitMode == "include" && pkgs.isNotEmpty()) {
+                var addedAny = false
+                for (pkg in pkgs) {
+                    try {
+                        builder.addAllowedApplication(pkg)
+                        addedAny = true
+                    } catch (_: Throwable) {
+                    }
+                }
+                if (!addedAny) {
+                    try {
+                        builder.addDisallowedApplication(packageName)
+                    } catch (_: Throwable) {
+                    }
+                }
+            } else {
+                try {
+                    builder.addDisallowedApplication(packageName)
+                } catch (_: Throwable) {
+                }
+                for (pkg in pkgs) {
+                    try {
+                        builder.addDisallowedApplication(pkg)
+                    } catch (_: Throwable) {
+                    }
+                }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -63,6 +125,7 @@ class KexeVpnService : VpnService() {
             }
 
             instance = this
+            registerNetWatcher()
             val fd = pfd.detachFd()
             KexeBridge.onVpnEstablished(fd, null)
         } catch (t: Throwable) {
@@ -73,6 +136,75 @@ class KexeVpnService : VpnService() {
         return START_NOT_STICKY
     }
 
+    private fun registerNetWatcher() {
+        unregisterNetWatcher()
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            synchronized(netLock) {
+                currentDefaultNet = null
+                watcherStartedAt = SystemClock.elapsedRealtime()
+                lastNetResetAt = 0L
+            }
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    val caps = try { cm.getNetworkCapabilities(network) } catch (_: Throwable) { null }
+                    if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                        return
+                    }
+                    var shouldReset = false
+                    synchronized(netLock) {
+                        val prev = currentDefaultNet
+                        currentDefaultNet = network
+                        val now = SystemClock.elapsedRealtime()
+                        if (prev != null && prev != network &&
+                            now - watcherStartedAt >= 2000L &&
+                            now - lastNetResetAt >= 1500L
+                        ) {
+                            lastNetResetAt = now
+                            shouldReset = true
+                        }
+                    }
+                    if (shouldReset) {
+                        notifyCoreNetworkChanged()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    synchronized(netLock) {
+                        if (currentDefaultNet == network) {
+                            currentDefaultNet = null
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            netCallback = cb
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun unregisterNetWatcher() {
+        val cb = netCallback ?: return
+        netCallback = null
+        synchronized(netLock) {
+            currentDefaultNet = null
+        }
+        try {
+            val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.unregisterNetworkCallback(cb)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun notifyCoreNetworkChanged() {
+        Thread {
+            try {
+                Mobile.onNetworkChanged()
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
     fun updateNotification(active: Boolean) {
         if (!active) return
         val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
@@ -80,6 +212,7 @@ class KexeVpnService : VpnService() {
     }
 
     fun stopTunnel() {
+        unregisterNetWatcher()
         if (instance === this) {
             instance = null
         }
@@ -93,9 +226,11 @@ class KexeVpnService : VpnService() {
         } catch (_: Throwable) {
         }
         stopSelf()
+        KexeTileService.requestUpdate(applicationContext)
     }
 
     override fun onRevoke() {
+        unregisterNetWatcher()
         if (instance === this) {
             instance = null
         }
@@ -110,6 +245,7 @@ class KexeVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        unregisterNetWatcher()
         if (instance === this) {
             instance = null
         }
@@ -160,7 +296,7 @@ class KexeVpnService : VpnService() {
             Notification.Builder(this)
         }
 
-        val text = if (active) "MASS 1.1 активен · TUN" else "MASS 1.1"
+        val text = if (active) "MASS 2.5 Asymmetric активен · TUN" else "MASS 2.5 Asymmetric"
         return builder
             .setContentTitle("KEXE")
             .setContentText(text)

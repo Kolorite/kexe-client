@@ -7,53 +7,69 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"kexe-client/pkg/toshus"
 )
 
-func TestStealthConnRoundTripAndCover(t *testing.T) {
-	c1, c2 := net.Pipe()
-	defer c1.Close()
-	defer c2.Close()
-
-	seed := make([]byte, 32)
-	_, _ = rand.Read(seed)
-
-	cli, err := NewStealthConn(c1, "test-secret", seed, false)
-	if err != nil {
-		t.Fatalf("client stealth init: %v", err)
+func TestStealthConnRoundTripAllModes(t *testing.T) {
+	modes := []struct {
+		name     string
+		protoVer byte
+		cipherID byte
+	}{
+		{"v2-aes-128-gcm", toshus.ProtoV2, toshus.CipherAES128GCM},
+		{"v2-chacha20", toshus.ProtoV2, toshus.CipherChaCha20Poly1305},
+		{"v1-compat", toshus.ProtoV1, toshus.CipherChaCha20Poly1305},
 	}
-	srv, err := NewStealthConn(c2, "test-secret", seed, true)
-	if err != nil {
-		t.Fatalf("server stealth init: %v", err)
-	}
-	defer cli.Close()
-	defer srv.Close()
 
-	cli.StartMutualCover()
-	srv.StartMutualCover()
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			c1, c2 := net.Pipe()
+			defer c1.Close()
+			defer c2.Close()
 
-	// Exceeds 32KB to exercise both anti-ML framing and full-size frames.
-	payload := make([]byte, 48*1024)
-	_, _ = rand.Read(payload)
+			seed := make([]byte, 32)
+			_, _ = rand.Read(seed)
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, werr := cli.Write(payload)
-		errCh <- werr
-	}()
+			cli, err := NewStealthConnV2(c1, "test-secret", seed, m.protoVer, m.cipherID, false)
+			if err != nil {
+				t.Fatalf("client stealth init: %v", err)
+			}
+			srv, err := NewStealthConnV2(c2, "test-secret", seed, m.protoVer, m.cipherID, true)
+			if err != nil {
+				t.Fatalf("server stealth init: %v", err)
+			}
+			defer cli.Close()
+			defer srv.Close()
 
-	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(srv, got); err != nil {
-		t.Fatalf("server read failed: %v", err)
-	}
-	if err := <-errCh; err != nil {
-		t.Fatalf("client write failed: %v", err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatal("decrypted payload mismatch")
+			cli.SetPacing(true)
+			cli.StartMutualCover()
+			srv.StartMutualCover()
+
+			payload := make([]byte, 96*1024)
+			_, _ = rand.Read(payload)
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, werr := cli.Write(payload)
+				errCh <- werr
+			}()
+
+			got := make([]byte, len(payload))
+			if _, err := io.ReadFull(srv, got); err != nil {
+				t.Fatalf("server read failed: %v", err)
+			}
+			if err := <-errCh; err != nil {
+				t.Fatalf("client write failed: %v", err)
+			}
+			if !bytes.Equal(got, payload) {
+				t.Fatal("decrypted payload mismatch")
+			}
+		})
 	}
 }
 
-func TestStealthConnRejectsWrongSecret(t *testing.T) {
+func TestStealthConnRejectsWrongSecretV2(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
@@ -61,8 +77,8 @@ func TestStealthConnRejectsWrongSecret(t *testing.T) {
 	seed := make([]byte, 32)
 	_, _ = rand.Read(seed)
 
-	cli, _ := NewStealthConn(c1, "secret-a", seed, false)
-	srv, _ := NewStealthConn(c2, "secret-b", seed, true)
+	cli, _ := NewStealthConnV2(c1, "secret-a", seed, toshus.ProtoV2, toshus.CipherAES128GCM, false)
+	srv, _ := NewStealthConnV2(c2, "secret-b", seed, toshus.ProtoV2, toshus.CipherAES128GCM, true)
 	defer cli.Close()
 	defer srv.Close()
 

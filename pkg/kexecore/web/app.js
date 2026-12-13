@@ -4,10 +4,16 @@ let state = null;
 let loadedSettings = false;
 let busy = false;
 let deployPoll = null;
+let deployAction = 'deploy';
 let lastLogsText = "";
 let lastNormalNav = "navMain";
 let editingProfId = "";
 let deployConsoleDirty = false;
+let installedAppsCache = null;
+let draftExcluded = new Set();
+let initialExcludedOrder = new Set();
+let appsOnlySelected = false;
+let draftAppMode = "exclude";
 
 const I18N = {
   ru: {
@@ -20,7 +26,7 @@ const I18N = {
     title_settings: "Настройки",
     uac_msg: "Для режима TUN нужны права Администратора",
     uac_btn: "От Админа",
-    m_pairs: "Пары",
+    m_pairs: "Каналы",
     m_direct: "Прямо",
     active_node: "Активный узел",
     kv_server: "Сервер",
@@ -33,6 +39,24 @@ const I18N = {
     btn_back: "← Назад",
     btn_delete: "Удалить",
     btn_copy_key: "Копировать mass://",
+    btn_show_qr: "QR-код",
+    title_scan_qr: "Импорт по QR-коду",
+    qr_scan_title: "Импорт по QR-коду",
+    qr_cam_btn: "Камера",
+    qr_file_btn: "Фото / скрин",
+    qr_cam_hint: "Наведите камеру на QR-код mass://",
+    qr_no_cam: "Камера недоступна — выберите скриншот или фото",
+    qr_decoding: "Распознаю QR-код...",
+    qr_not_mass: "QR распознан, но это не ключ mass://",
+    qr_bad: "Не удалось распознать QR-код",
+    set_upd_title: "Обновления KEXE",
+    set_upd_idle: "GitHub Releases",
+    set_upd_btn: "Проверить",
+    set_upd_checking: "Проверка...",
+    set_upd_latest: "Установлена последняя версия",
+    set_upd_avail: "Доступна версия v",
+    set_upd_err: "Ошибка проверки обновлений",
+    upd_download: "Скачать",
     lbl_name: "Название",
     ph_name: "Мой сервер",
     lbl_ip_port: "IP и порт",
@@ -43,7 +67,7 @@ const I18N = {
     lbl_secret: "Секретный ключ TOSHUS-MESS",
     lbl_pacing: "Шейпинг пауз между пакетами (Pacing)",
     btn_save_prof: "Сохранить изменения",
-    dp_title: "Установка MASS Server 1.1 на VDS",
+    dp_title: "Установка MASS Server 2.5 на VDS",
     dp_host: "SSH IP сервера",
     dp_port: "SSH порт",
     dp_user: "Логин",
@@ -62,11 +86,32 @@ const I18N = {
     btn_uninstall: 'Удалить MASS Server с VDS',
     btn_uninstalling: 'Удаление...',
     confirm_uninstall: 'Удалить MASS Server с этого VDS и освободить все его порты?',
-    btn_deploy: "Установить MASS Server 1.1",
+    btn_deploy: "Установить MASS Server 2.5",
     btn_deploying: "Установка...",
-    dp_ready: "Готов к установке MASS 1.1. Сервер подберёт резервные порты и пул зеркал, а при обновлении сохранит текущий ключ.",
+    dp_ready: "Готов к установке MASS 2.5 Asymmetric (X25519 PFS, AES-128-GCM / ChaCha20, тюнинг ядра под нагрузку). При обновлении сохранит текущий ключ.",
     rt_title: "Маршрутизация LVES+ и POLNUG",
     btn_clear_cache: "Сброс кэша",
+    rt_apps_title: "Приложения и VPN",
+    rt_apps_btn: "Выбрать ›",
+    rt_apps_sub_zero: "Все приложения идут через VPN",
+    rt_apps_sub_cnt: "Мимо VPN: ",
+    rt_apps_sub_inc: "Только через VPN: ",
+    apps_mode_exclude: "Мимо VPN",
+    apps_mode_include: "Только через VPN",
+    apps_hint_exclude: "Отмеченные приложения идут напрямую (банки, такси), всё остальное — через KEXE.",
+    apps_hint_include: "Через KEXE идут только отмеченные приложения, остальной телефон идёт напрямую.",
+    set_autostart_title_android: "Автозапуск при старте телефона",
+    set_autostart_on_android: "Включён (подключает VPN после загрузки)",
+    ph_app_search: "Поиск по названию или пакету...",
+    apps_only_sel: "Только выбранные",
+    apps_show_all: "Показать все",
+    apps_selected_cnt: "Выбрано: ",
+    apps_loading: "Загрузка списка приложений...",
+    apps_empty: "Ничего не найдено",
+    apps_load_err: "Не удалось получить список приложений",
+    btn_save_apps: "Сохранить исключения",
+    toast_apps_saved: "Исключения сохранены",
+    toast_apps_reconnect: "Сохранено · переподключитесь для применения",
     rt_preset_title: "Региональный пресет",
     rt_preset_sub: "Автовыбор по языку ОС или импорт файла",
     preset_ru: "Россия (RU)",
@@ -75,7 +120,7 @@ const I18N = {
     btn_imp_route: "Импорт файла (.json)",
     btn_exp_route: "Экспорт файла (.json)",
     rt_lves_title: "LVES+ (пробник доступности)",
-    rt_lves_desc: "Живые сайты идут мимо VDS, заблокированные - в MASS. Выкл = всё вне Direct сразу в MASS.",
+    rt_lves_desc: "Экономия VDS: проверяет новые сайты напрямую и уводит заблокированные в MASS. Для макс. приватности выключите.",
     rt_doh: "Резервный DoH (через запятую)",
     rt_direct: "Всегда напрямую - POLNUG Direct",
     rt_vpn: "Всегда в туннель - POLNUG MASS",
@@ -83,17 +128,17 @@ const I18N = {
     logs_title: "Журнал событий",
     btn_copy: "Копировать",
     btn_clear: "Очистить",
-    info_title: "Спецификация · KEXE / MASS 1.1",
-    spec_mass: "Транспортный протокол. Разделяет отправку и приём на разные каналы (Split Up/Down 2x2 с окном 1.5 МБ и мягким стартом), поддерживает мультипорт с автоперескоком и плановую ротацию пар в фоне.",
-    spec_kexe: "Официальный клиент протокола MASS. Поднимает системный интерфейс Wintun с прямым /32 bypass-маршрутом до VDS, сворачивается в трей по крестику и умеет сам разворачивать сервер по SSH.",
-    spec_toshus: "Входной замок. Зеркалит реальное TLS 1.3 рукопожатие из пула внешних сайтов без домена, сертификатов и привязки к часам, режет ClientHello в двух случайных точках и защищает зеркала от пустых сканеров.",
-    spec_vesus: "Камуфляж потока. Подделывает TLS-отпечаток браузера (Firefox/Chrome), формирует анти-ML профиль размеров на первых 32 КБ, добавляет паддинг кадров и встречный маскировочный трафик MC.",
-    spec_lves: "Раздельный DNS-резолвер. Локальные домены переводятся напрямую (77.88.8.8), зарубежные запросы и прямой TCP:53 идут строго внутри туннеля MASS, а AAAA (IPv6) гасится от утечек.",
-    spec_lves_plus: "Автопробник доступности. Проверяет незнакомые сайты на блокировку и троттлинг 16 КБ: доступные пускает напрямую, заблокированные кэширует и уводит в MASS.",
-    spec_polnug: "Шлюз раздельного туннелирования. Разводит трафик по спискам Direct (.ru, маркетплейсы, MAX, VK, Яндекс) и MASS (или отдаёт автоопределение на LVES+).",
+    info_title: "Спецификация · KEXE / MASS 2.5 Asymmetric",
+    spec_mass: "Асимметричный мультиплексированный транспорт. Исходящий трафик и реалтайм UDP (звонки, Discord, DNS) идут по TCP:443, а скачивание — по UDP с пейсингом TYAZH, восстановлением потерь XOR-FEC и автоматическим откатом на TCP, если сеть режет UDP.",
+    spec_kexe: "Клиент MASS под Windows и Android на общем Go-ядре. Поднимает системный TUN (Wintun / VpnService + gVisor) с мгновенным сбросом IPv6 и QUIC UDP:443, восстанавливает пул при смене сети и умеет разворачивать сервер на VDS по SSH.",
+    spec_toshus: "Слой рукопожатия и авторизации. Проксирует реальный TLS 1.3 к внешнему зеркалу с проверкой сертификата, выполняет обмен ключами X25519 (PFS) и согласование шифра; неавторизованные подключения ограничиваются по объёму и времени.",
+    spec_vesus: "Шифрование и оформление потока. Автоматически выбирает аппаратный AES-128-GCM или ChaCha20-Poly1305 (для 32-бит ARM), использует неявный counter-nonce, держит размер TLS-записей в пределах RFC 8446 и маскирует заголовки MACC UDP.",
+    spec_lves: "Локальный Split-DNS. Домены из списка Direct резолвятся напрямую, остальные запросы (включая TXT, SRV, MX) идут строго внутри туннеля без отката на провайдерский DoH; записи AAAA и HTTPS подавляются.",
+    spec_lves_plus: "Пробник доступности для экономии трафика VDS. Проверяет незнакомые домены напрямую на блокировку и 16 КБ троттлинг: доступные идут мимо сервера, заблокированные кэшируются и уходят в MASS. Для максимальной приватности отключается.",
+    spec_polnug: "Маршрутизатор раздельного туннелирования. Разводит соединения по правилам Direct и MASS (домены, IP и CIDR-подсети), поддерживает пресеты, JSON-экспорт и выбор приложений на Android.",
     set_title: "Настройки KEXE",
     set_lang_title: "Язык / Language",
-    set_lang_sub: "Автоопределение по языку Windows",
+    set_lang_sub: "Автоопределение по языку системы",
     set_theme_title: "Тема интерфейса",
     theme_dark: "Ночная тема (по умолчанию)",
     theme_light: "Дневная тема",
@@ -101,7 +146,7 @@ const I18N = {
     set_notify_on: "Показывать статус подключения",
     set_notify_off: "Отключены",
     set_autostart_title: "Автозапуск с Windows",
-    set_autostart_on: "Включён (трей; для TUN нужны права Админа)",
+    set_autostart_on: "Включён (трей; планировщик задач с правами Админа)",
     set_autostart_off: "Выключен",
     set_versions: "Версии компонентов",
     ver_kexe: "Клиент KEXE",
@@ -138,7 +183,8 @@ const I18N = {
     toast_mode_socks: "Режим: SOCKS5",
     toast_no_core: "Нет связи с ядром KEXE",
     toast_dp_fields: "Введи IP сервера и пароль root",
-    toast_dp_done: "Сервер MASS 1.1 установлен",
+    toast_dp_done: "Сервер MASS 2.5 Asymmetric установлен",
+    toast_uninstall_done: "MASS Server удалён с VDS",
     toast_prof_switched: "Сервер переключён",
     toast_prof_selected: "Выбран: ",
     toast_prof_active: "Выбран активным",
@@ -171,7 +217,7 @@ const I18N = {
     title_settings: "Settings",
     uac_msg: "Administrator privileges are required for TUN mode",
     uac_btn: "Run as Admin",
-    m_pairs: "Pairs",
+    m_pairs: "Links",
     m_direct: "Direct",
     active_node: "Active Node",
     kv_server: "Server",
@@ -184,6 +230,24 @@ const I18N = {
     btn_back: "← Back",
     btn_delete: "Delete",
     btn_copy_key: "Copy mass://",
+    btn_show_qr: "QR Code",
+    title_scan_qr: "Import from QR code",
+    qr_scan_title: "Import from QR Code",
+    qr_cam_btn: "Camera",
+    qr_file_btn: "Photo / Image",
+    qr_cam_hint: "Point camera at a mass:// QR code",
+    qr_no_cam: "Camera unavailable — pick a photo or screenshot",
+    qr_decoding: "Decoding QR code...",
+    qr_not_mass: "QR decoded, but it is not a mass:// key",
+    qr_bad: "Could not recognize QR code",
+    set_upd_title: "KEXE Updates",
+    set_upd_idle: "GitHub Releases",
+    set_upd_btn: "Check",
+    set_upd_checking: "Checking...",
+    set_upd_latest: "You are on the latest version",
+    set_upd_avail: "Update available: v",
+    set_upd_err: "Failed to check updates",
+    upd_download: "Download",
     lbl_name: "Name",
     ph_name: "My Server",
     lbl_ip_port: "IP & Port",
@@ -194,7 +258,7 @@ const I18N = {
     lbl_secret: "TOSHUS-MESS Secret Key",
     lbl_pacing: "Packet Pacing (inter-packet jitter)",
     btn_save_prof: "Save Changes",
-    dp_title: "Deploy MASS Server 1.1 to VPS",
+    dp_title: "Deploy MASS Server 2.5 to VPS",
     dp_host: "Server SSH IP",
     dp_port: "SSH Port",
     dp_user: "Username",
@@ -213,11 +277,32 @@ const I18N = {
     btn_uninstall: 'Uninstall MASS Server from VPS',
     btn_uninstalling: 'Removing...',
     confirm_uninstall: 'Remove MASS Server from this VPS and free all its ports?',
-    btn_deploy: "Deploy MASS Server 1.1",
+    btn_deploy: "Deploy MASS Server 2.5",
     btn_deploying: "Deploying...",
-    dp_ready: "Ready to deploy MASS 1.1. The installer selects backup ports and TLS mirrors automatically, keeping any existing key on upgrade.",
+    dp_ready: "Ready to deploy MASS 2.5 Asymmetric (X25519 PFS, AES-128-GCM / ChaCha20, high-load kernel tuning). Preserves existing key on upgrade.",
     rt_title: "LVES+ & POLNUG Routing",
     btn_clear_cache: "Clear Cache",
+    rt_apps_title: "Per-App VPN",
+    rt_apps_btn: "Select ›",
+    rt_apps_sub_zero: "All apps go through VPN",
+    rt_apps_sub_cnt: "Bypass VPN: ",
+    rt_apps_sub_inc: "VPN only: ",
+    apps_mode_exclude: "Bypass VPN",
+    apps_mode_include: "VPN Only",
+    apps_hint_exclude: "Selected apps bypass the VPN directly; all other apps use KEXE.",
+    apps_hint_include: "Only selected apps route through KEXE; all other apps connect directly.",
+    set_autostart_title_android: "Auto-connect on boot",
+    set_autostart_on_android: "Enabled (starts VPN after device boot)",
+    ph_app_search: "Search app or package...",
+    apps_only_sel: "Selected only",
+    apps_show_all: "Show all",
+    apps_selected_cnt: "Selected: ",
+    apps_loading: "Loading installed apps...",
+    apps_empty: "No matching apps",
+    apps_load_err: "Failed to load apps",
+    btn_save_apps: "Save Exclusions",
+    toast_apps_saved: "Exclusions saved",
+    toast_apps_reconnect: "Saved · reconnect VPN to apply",
     rt_preset_title: "Region Preset",
     rt_preset_sub: "Auto-picked from OS language or import JSON",
     preset_ru: "Russia (RU)",
@@ -226,7 +311,7 @@ const I18N = {
     btn_imp_route: "Import file (.json)",
     btn_exp_route: "Export file (.json)",
     rt_lves_title: "LVES+ (Active Reachability Probe)",
-    rt_lves_desc: "Reachable sites bypass the VPS; blocked sites route via MASS. Off = everything outside Direct uses MASS.",
+    rt_lves_desc: "Saves VPS traffic by probing unknown sites directly first. Turn Off for maximum privacy (all non-Direct via MASS).",
     rt_doh: "Fallback DoH (comma-separated)",
     rt_direct: "Always Direct - POLNUG Direct",
     rt_vpn: "Always Tunnel - POLNUG MASS",
@@ -234,17 +319,17 @@ const I18N = {
     logs_title: "Event Log",
     btn_copy: "Copy",
     btn_clear: "Clear",
-    info_title: "Specification · KEXE / MASS 1.1",
-    spec_mass: "Transport protocol. Splits upload and download across separate channels (Split Up/Down 2x2 with a 1.5 MB stream window and soft start), supports multi-port failover and background pair rotation.",
-    spec_kexe: "Official MASS client for Windows. Creates a Wintun system interface with a direct /32 VPS bypass route, minimizes to tray on close, and deploys servers over SSH.",
-    spec_toshus: "Entry handshake layer. Mirrors a genuine TLS 1.3 handshake from an external mirror pool without owning a domain or certificates, applies floating 2-stage HelloSplit, and blocks idle port scanners.",
-    spec_vesus: "Stream obfuscation. Imitates browser uTLS fingerprints (Firefox/Chrome), shapes the first 32 KB against ML classifiers, adds frame padding, and injects MC cover traffic.",
-    spec_lves: "Split-DNS resolver. Resolves local domains directly, routes foreign DNS and raw TCP:53 strictly through the MASS tunnel, and drops AAAA (IPv6) queries to prevent leaks.",
-    spec_lves_plus: "Active reachability probe. Checks unknown destinations for blocking or 16 KB throttling: direct if healthy, cached and routed through MASS if throttled.",
-    spec_polnug: "Split-tunneling policy gateway. Routes traffic according to Direct/MASS rules or delegates blocked hosts to LVES+.",
+    info_title: "Specification · KEXE / MASS 2.5 Asymmetric",
+    spec_mass: "Asymmetric multiplexed transport. Uplink and real-time UDP flows (calls, Discord, DNS) run over TCP:443, while downloads use UDP with TYAZH pacing, XOR-FEC loss recovery, and automatic TCP fallback when UDP is blocked.",
+    spec_kexe: "Windows and Android client built on a shared Go core. Runs system TUN (Wintun / VpnService + gVisor) with instant IPv6 and QUIC UDP:443 reject, recovers tunnels on network switch, and deploys VPS servers over SSH.",
+    spec_toshus: "Handshake and authentication layer. Mirrors real TLS 1.3 to an external site with certificate verification, runs X25519 PFS key exchange and cipher negotiation, and caps unauthenticated traffic by size and duration.",
+    spec_vesus: "Stream encryption and framing. Auto-selects hardware AES-128-GCM or ChaCha20-Poly1305 (32-bit ARM), uses implicit counter-nonces, keeps TLS records within RFC 8446 limits, and protects MACC UDP headers.",
+    spec_lves: "Local Split-DNS resolver. Direct domains resolve locally; all other queries (including TXT, SRV, MX) stay inside the tunnel with no ISP DoH fallback; AAAA and HTTPS records are suppressed.",
+    spec_lves_plus: "Reachability probe to save VPS bandwidth. Tests unknown domains directly for blocking or 16 KB throttling: reachable hosts go direct, blocked ones are cached and routed through MASS. Turn off for maximum privacy.",
+    spec_polnug: "Split-tunneling policy router. Matches traffic against Direct and MASS rules (domains, IPs, and CIDR subnets), with region presets, JSON import/export, and per-app selection on Android.",
     set_title: "KEXE Settings",
     set_lang_title: "Language / Язык",
-    set_lang_sub: "Auto-detected from Windows UI language",
+    set_lang_sub: "Auto-detected from OS language",
     set_theme_title: "Interface Theme",
     theme_dark: "Dark theme (default)",
     theme_light: "Light theme",
@@ -252,7 +337,7 @@ const I18N = {
     set_notify_on: "Show connection status",
     set_notify_off: "Disabled",
     set_autostart_title: "Launch at Windows startup",
-    set_autostart_on: "Enabled (tray; TUN requires Admin)",
+    set_autostart_on: "Enabled (tray; elevated Task Scheduler when Admin)",
     set_autostart_off: "Disabled",
     set_versions: "Component Versions",
     ver_kexe: "KEXE Client",
@@ -289,7 +374,8 @@ const I18N = {
     toast_mode_socks: "Mode: SOCKS5",
     toast_no_core: "Lost connection to KEXE core",
     toast_dp_fields: "Enter server IP and root password",
-    toast_dp_done: "MASS Server 1.1 deployed",
+    toast_dp_done: "MASS Server 2.5 deployed",
+    toast_uninstall_done: "MASS Server removed from VPS",
     toast_prof_switched: "Server switched",
     toast_prof_selected: "Selected: ",
     toast_prof_active: "Set as active",
@@ -386,10 +472,16 @@ function applyThemeUI(theme) {
 }
 
 function applyAutoStartUI(enabled) {
+  const isAndroid = state && state.platform === 'android';
+  const ttl = document.getElementById('autostartTitle');
+  if (ttl) ttl.innerText = isAndroid ? t('set_autostart_title_android') : t('set_autostart_title');
   const cb = document.getElementById('cfgAutoStart');
   if (cb) cb.checked = !!enabled;
   const lbl = document.getElementById('autostartLabel');
-  if (lbl) lbl.innerText = enabled ? t('set_autostart_on') : t('set_autostart_off');
+  if (lbl) {
+    if (!enabled) lbl.innerText = t('set_autostart_off');
+    else lbl.innerText = isAndroid ? t('set_autostart_on_android') : t('set_autostart_on');
+  }
 }
 
 function applyNotifyUI(enabled) {
@@ -457,6 +549,7 @@ function activateView(navId) {
     document.getElementById(navMap[k]).classList.toggle('show', k === navId);
   });
   if (navId === 'navProf') showProfList();
+  if (navId === 'navRoute') showRouteMain();
   if (navId === 'navLogs') fetchLogs();
 }
 
@@ -631,11 +724,15 @@ document.getElementById('btnDeploy').addEventListener('click', async function() 
   const btn = document.getElementById('btnDeploy');
   btn.disabled = true;
   btn.innerText = t('btn_deploying');
+  const ubtn = document.getElementById('btnUninstall');
+  if (ubtn) ubtn.disabled = true;
+  deployAction = 'deploy';
   const r = await api('/api/deploy/start', {method:'POST', body:JSON.stringify(payload)});
   if (!r.ok) {
     showToast(await r.text());
     btn.disabled = false;
     btn.innerText = t('btn_deploy');
+    if (ubtn) ubtn.disabled = false;
     return;
   }
   deployConsoleDirty = true;
@@ -657,9 +754,14 @@ async function pollDeploy() {
     deployPoll = null;
     const btn = document.getElementById('btnDeploy');
     btn.disabled = false;
-    btn.innerText = t('btn_deploy'); const ubtn = document.getElementById('btnUninstall'); if (ubtn) { ubtn.disabled = false; ubtn.innerText = t('btn_uninstall'); }
+    btn.innerText = t('btn_deploy');
+    const ubtn = document.getElementById('btnUninstall');
+    if (ubtn) {
+      ubtn.disabled = false;
+      ubtn.innerText = t('btn_uninstall');
+    }
     if (d.done) {
-      showToast(t('toast_dp_done'));
+      showToast(deployAction === 'uninstall' ? t('toast_uninstall_done') : t('toast_dp_done'));
       upd();
     }
   }
@@ -889,8 +991,21 @@ function renderStateUI(d) {
   if (modeSeg) modeSeg.style.display = isAndroid ? 'none' : '';
   const rowNotify = document.getElementById('rowNotify');
   if (rowNotify) rowNotify.style.display = isAndroid ? 'none' : '';
-  const rowAutoStart = document.getElementById('rowAutoStart');
-  if (rowAutoStart) rowAutoStart.style.display = isAndroid ? 'none' : '';
+  applyAutoStartUI(!!d.autostart);
+  const rowExcl = document.getElementById('rowExcludedApps');
+  if (rowExcl) {
+    rowExcl.style.display = isAndroid ? '' : 'none';
+    const exCnt = (d.excluded_apps || []).length;
+    const sub = document.getElementById('excludedAppsSub');
+    if (sub) {
+      if (exCnt === 0) sub.innerText = t('rt_apps_sub_zero');
+      else sub.innerText = (d.app_split_mode === 'include' ? t('rt_apps_sub_inc') : t('rt_apps_sub_cnt')) + exCnt;
+    }
+  }
+  const nbv = document.getElementById('navBrandVer');
+  if (nbv && d.version) nbv.innerText = 'v' + d.version;
+  const nfv = document.getElementById('navFootVer');
+  if (nfv && d.version) nfv.innerText = 'v' + d.version;
   document.getElementById('uacBar').classList.toggle('show', !isAndroid && d.mode === 'tun' && !d.is_admin);
 
   const btn = document.getElementById('btnToggle');
@@ -898,7 +1013,10 @@ function renderStateUI(d) {
     btn.className = 'power-btn on';
     document.getElementById('powerTxt').innerText = t('btn_stop');
     document.getElementById('stTitle').innerText = d.mode === 'tun' ? t('st_on_tun') : t('st_on_socks');
-    document.getElementById('stMeta').innerText = 'MASS ' + d.protocol_version + ' · Split 2x2 · LVES+ ' + (d.lves_plus ? t('on_short') : t('off_short'));
+    const maccTag = d.macc_udp_active
+      ? ('UDP+FEC' + (d.macc_fec_recovered > 0 ? (' [' + d.macc_fec_recovered + ']') : ''))
+      : 'TCP Fallback';
+    document.getElementById('stMeta').innerText = 'MASS ' + d.protocol_version + ' · ' + maccTag + (d.active_cipher ? (' · ' + d.active_cipher) : '') + ' · LVES+ ' + (d.lves_plus ? t('on_short') : t('off_short'));
   } else {
     btn.className = 'power-btn';
     document.getElementById('powerTxt').innerText = t('btn_start');
@@ -932,7 +1050,7 @@ function renderStateUI(d) {
     const extraCnt = mList.length > 1 ? (' (+' + (mList.length - 1) + ')') : '';
     document.getElementById('kvSni').innerText = shownMirror + extraCnt + ' · ' + (ap.fingerprint || 'firefox');
 
-    document.getElementById('kvVesus').innerText = 'MC + Anti-ML 32KB' + (ap.pacing ? ' + Pacing' : '');
+    document.getElementById('kvVesus').innerText = (d.active_cipher ? (d.active_cipher + ' · X25519 PFS') : 'X25519 PFS · Auto AEAD') + (ap.pacing ? ' + Pacing' : '');
   } else {
     document.getElementById('kvSrv').innerText = '—';
     document.getElementById('kvSni').innerText = '—';
@@ -943,9 +1061,9 @@ function renderStateUI(d) {
     document.getElementById('vKexe').innerText = 'v' + d.components.kexe;
     document.getElementById('vMass').innerText = 'v' + d.components.mass;
     document.getElementById('vSplit').innerText = 'v' + d.components.massproto;
-    document.getElementById('vToshus').innerText = d.components.toshus;
-    document.getElementById('vVesus').innerText = d.components.vesus;
-    document.getElementById('vLves').innerText = d.components.lves;
+    document.getElementById('vToshus').innerText = 'v' + d.components.toshus;
+    document.getElementById('vVesus').innerText = 'v' + d.components.vesus;
+    document.getElementById('vLves').innerText = 'v' + d.components.lves;
     document.getElementById('vPolnug').innerText = 'v' + d.components.polnug;
   }
 }
@@ -953,7 +1071,7 @@ function renderStateUI(d) {
 let lastProfSig = '';
 
 async function upd() {
-  if (busy) return;
+  if (busy || document.hidden) return;
   try {
     const r = await api('/api/state');
     if (!r.ok) return;
@@ -978,13 +1096,16 @@ async function upd() {
     const sig = JSON.stringify(d.profiles || []) + d.active_profile_id;
     if (sig !== lastProfSig) {
       renderProfiles(d);
-	lastProfSig = sig;
+      lastProfSig = sig;
     }
 
     if (document.getElementById('viewLogs').classList.contains('show')) fetchLogs();
   } catch(e) {}
 }
 
+document.addEventListener('visibilitychange', function() {
+  if (!document.hidden) upd();
+});
 setInterval(upd, 1000);
 upd();
 
@@ -1005,6 +1126,7 @@ document.getElementById('btnUninstall')?.addEventListener('click', async functio
   ubtn.disabled = true;
   if (dbtn) dbtn.disabled = true;
   ubtn.innerText = t('btn_uninstalling');
+  deployAction = 'uninstall';
   const r = await api('/api/deploy/uninstall', {method:'POST', body:JSON.stringify(payload)});
   if (!r.ok) {
     showToast(await r.text());
@@ -1018,3 +1140,413 @@ document.getElementById('btnUninstall')?.addEventListener('click', async functio
   deployPoll = setInterval(pollDeploy, 900);
   pollDeploy();
 });
+
+function showRouteMain() {
+  const mv = document.getElementById('routeMainView');
+  const av = document.getElementById('routeAppsView');
+  if (av) av.classList.remove('show');
+  if (mv) mv.classList.add('show');
+}
+
+function updateAppModeUI() {
+  document.getElementById('appModeExclude')?.classList.toggle('active', draftAppMode !== 'include');
+  document.getElementById('appModeInclude')?.classList.toggle('active', draftAppMode === 'include');
+  const hint = document.getElementById('appModeHint');
+  if (hint) hint.innerText = draftAppMode === 'include' ? t('apps_hint_include') : t('apps_hint_exclude');
+}
+
+function updateAppSelCount() {
+  updateAppModeUI();
+  const el = document.getElementById('appSelCount');
+  if (el) el.innerText = t('apps_selected_cnt') + draftExcluded.size;
+  const fbtn = document.getElementById('btnAppsOnlySel');
+  if (fbtn) {
+    fbtn.innerText = appsOnlySelected ? t('apps_show_all') : t('apps_only_sel');
+    fbtn.className = appsOnlySelected ? 'btn btn-sm btn-ok' : 'btn btn-sm';
+  }
+}
+
+function renderAppList() {
+  const box = document.getElementById('appList');
+  if (!box) return;
+  updateAppSelCount();
+  if (!installedAppsCache) {
+    box.innerHTML = '<div class="empty-state"></div>';
+    box.firstChild.innerText = t('apps_loading');
+    return;
+  }
+  const q = (document.getElementById('appSearch')?.value || '').trim().toLowerCase();
+  const filtered = installedAppsCache.filter(function(a) {
+    if (appsOnlySelected && !draftExcluded.has(a.package)) return false;
+    if (!q) return true;
+    return a.name.toLowerCase().includes(q) || a.package.toLowerCase().includes(q);
+  });
+  // Stable order: initially selected apps stay on top, tapping never jumps rows
+  filtered.sort(function(a, b) {
+    const as = initialExcludedOrder.has(a.package) ? 0 : 1;
+    const bs = initialExcludedOrder.has(b.package) ? 0 : 1;
+    if (as !== bs) return as - bs;
+    return a.name.localeCompare(b.name);
+  });
+
+  box.innerHTML = '';
+  if (filtered.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    empty.innerText = t('apps_empty');
+    box.appendChild(empty);
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  filtered.forEach(function(app) {
+    const isSel = draftExcluded.has(app.package);
+    const row = document.createElement('div');
+    row.className = 'app-row' + (isSel ? ' sel' : '');
+
+    const chk = document.createElement('span');
+    chk.className = 'srv-check' + (isSel ? ' active' : '');
+    chk.innerHTML = '<svg viewBox="0 0 24 24"><polyline points="20 6 9 17 4 12"/></svg>';
+
+    const body = document.createElement('div');
+    body.className = 'srv-body';
+    const nm = document.createElement('div');
+    nm.className = 'srv-name';
+    nm.innerText = app.name;
+    const pk = document.createElement('div');
+    pk.className = 'srv-sub';
+    pk.innerText = app.package;
+    body.appendChild(nm);
+    body.appendChild(pk);
+
+    row.addEventListener('click', function() {
+      if (draftExcluded.has(app.package)) {
+        draftExcluded.delete(app.package);
+        row.classList.remove('sel');
+        chk.classList.remove('active');
+      } else {
+        draftExcluded.add(app.package);
+        row.classList.add('sel');
+        chk.classList.add('active');
+      }
+      updateAppSelCount();
+    });
+
+    row.appendChild(chk);
+    row.appendChild(body);
+    frag.appendChild(row);
+  });
+  box.appendChild(frag);
+}
+
+document.getElementById('appModeExclude')?.addEventListener('click', function() {
+  draftAppMode = 'exclude';
+  updateAppModeUI();
+});
+
+document.getElementById('appModeInclude')?.addEventListener('click', function() {
+  draftAppMode = 'include';
+  updateAppModeUI();
+});
+
+document.getElementById('btnOpenApps')?.addEventListener('click', async function() {
+  draftExcluded = new Set((state && state.excluded_apps) || []);
+  initialExcludedOrder = new Set(draftExcluded);
+  draftAppMode = (state && state.app_split_mode === 'include') ? 'include' : 'exclude';
+  appsOnlySelected = false;
+  const search = document.getElementById('appSearch');
+  if (search) search.value = '';
+
+  document.getElementById('routeMainView').classList.remove('show');
+  document.getElementById('routeAppsView').classList.add('show');
+  renderAppList();
+
+  if (!installedAppsCache) {
+    try {
+      const r = await api('/api/apps');
+      if (r.ok) {
+        installedAppsCache = await r.json();
+        renderAppList();
+      } else {
+        showToast(t('apps_load_err'));
+      }
+    } catch (e) {
+      showToast(t('apps_load_err'));
+    }
+  }
+});
+
+document.getElementById('btnAppsBack')?.addEventListener('click', showRouteMain);
+
+document.getElementById('btnAppsReset')?.addEventListener('click', function() {
+  draftExcluded.clear();
+  initialExcludedOrder.clear();
+  appsOnlySelected = false;
+  renderAppList();
+});
+
+document.getElementById('btnAppsOnlySel')?.addEventListener('click', function() {
+  appsOnlySelected = !appsOnlySelected;
+  renderAppList();
+});
+
+document.getElementById('appSearch')?.addEventListener('input', renderAppList);
+
+document.getElementById('btnSaveApps')?.addEventListener('click', async function() {
+  const btn = document.getElementById('btnSaveApps');
+  btn.disabled = true;
+  try {
+    const r = await api('/api/apps/excluded', {
+      method: 'POST',
+      body: JSON.stringify({packages: Array.from(draftExcluded), mode: draftAppMode})
+    });
+    if (r.ok) {
+      const res = await r.json();
+      showToast(res.need_reconnect ? t('toast_apps_reconnect') : t('toast_apps_saved'));
+      showRouteMain();
+      upd();
+    } else {
+      showToast(await r.text());
+    }
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+let qrShownUri = '';
+let qrCamStream = null;
+let qrScanTimer = null;
+let qrScanBusy = false;
+let latestUpdateUrl = '';
+
+function stopQrCamera() {
+  if (qrScanTimer) {
+    clearInterval(qrScanTimer);
+    qrScanTimer = null;
+  }
+  qrScanBusy = false;
+  if (qrCamStream) {
+    qrCamStream.getTracks().forEach(function(tr) { try { tr.stop(); } catch(e) {} });
+    qrCamStream = null;
+  }
+  const v = document.getElementById('qrVideo');
+  if (v) v.srcObject = null;
+  const wrap = document.getElementById('qrVideoWrap');
+  if (wrap) wrap.classList.remove('show');
+}
+
+function closeQrScanModal() {
+  stopQrCamera();
+  document.getElementById('qrScanModal')?.classList.remove('show');
+}
+
+async function importMassFromQrText(text) {
+  const clean = (text || '').trim();
+  if (!clean.startsWith('mass://')) {
+    document.getElementById('qrScanStatus').innerText = t('qr_not_mass');
+    return false;
+  }
+  const r = await api('/api/profile/import', {method:'POST', body:JSON.stringify({uri: clean})});
+  if (r.ok) {
+    closeQrScanModal();
+    showToast(t('toast_imported'));
+    upd();
+    return true;
+  }
+  document.getElementById('qrScanStatus').innerText = await r.text();
+  return false;
+}
+
+async function decodeCanvasToMass(canvas) {
+  const blob = await new Promise(function(resolve) {
+    canvas.toBlob(resolve, 'image/jpeg', 0.88);
+  });
+  if (!blob) return null;
+  const r = await api('/api/qr/decode', {method:'POST', body: blob});
+  if (!r.ok) return null;
+  const data = await r.json();
+  return data.text || null;
+}
+
+async function startQrCamera() {
+  stopQrCamera();
+  const st = document.getElementById('qrScanStatus');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    st.innerText = t('qr_no_cam');
+    return;
+  }
+  try {
+    qrCamStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 720 }, height: { ideal: 720 } },
+      audio: false
+    });
+    const v = document.getElementById('qrVideo');
+    v.srcObject = qrCamStream;
+    await v.play();
+    document.getElementById('qrVideoWrap').classList.add('show');
+    st.innerText = t('qr_cam_hint');
+
+    const canvas = document.createElement('canvas');
+    qrScanTimer = setInterval(async function() {
+      if (qrScanBusy || !qrCamStream || v.readyState < 2 || !v.videoWidth) return;
+      qrScanBusy = true;
+      try {
+        const maxSide = 720;
+        const scale = Math.min(1, maxSide / Math.max(v.videoWidth, v.videoHeight));
+        canvas.width = Math.round(v.videoWidth * scale);
+        canvas.height = Math.round(v.videoHeight * scale);
+        canvas.getContext('2d').drawImage(v, 0, 0, canvas.width, canvas.height);
+        const text = await decodeCanvasToMass(canvas);
+        if (text) {
+          await importMassFromQrText(text);
+        }
+      } catch(e) {}
+      qrScanBusy = false;
+    }, 450);
+  } catch (e) {
+    st.innerText = t('qr_no_cam');
+  }
+}
+
+document.getElementById('btnShowQr')?.addEventListener('click', async function() {
+  const id = editingProfId || (state && state.active_profile_id);
+  if (!id) return;
+  const r = await api('/api/profile/qr?id=' + encodeURIComponent(id));
+  if (!r.ok) {
+    showToast(await r.text());
+    return;
+  }
+  const data = await r.json();
+  qrShownUri = data.uri || '';
+  document.getElementById('qrShowTitle').innerText = data.name || t('btn_show_qr');
+  document.getElementById('qrShowImg').src = data.data_url;
+  document.getElementById('qrShowModal').classList.add('show');
+});
+
+document.getElementById('btnQrShowClose')?.addEventListener('click', function() {
+  document.getElementById('qrShowModal').classList.remove('show');
+});
+
+document.getElementById('qrShowModal')?.addEventListener('click', function(e) {
+  if (e.target === this) this.classList.remove('show');
+});
+
+document.getElementById('btnQrCopyUri')?.addEventListener('click', async function() {
+  if (!qrShownUri) return;
+  if (await copyNative(qrShownUri)) showToast(t('toast_key_copied'));
+  else showToast(t('toast_copy_fail'));
+});
+
+document.getElementById('btnScanQr')?.addEventListener('click', function() {
+  document.getElementById('qrScanStatus').innerText = '';
+  document.getElementById('qrScanModal').classList.add('show');
+  if (state && state.platform === 'android') {
+    startQrCamera();
+  } else {
+    document.getElementById('qrScanStatus').innerText = t('qr_no_cam');
+  }
+});
+
+document.getElementById('btnQrScanClose')?.addEventListener('click', closeQrScanModal);
+
+document.getElementById('qrScanModal')?.addEventListener('click', function(e) {
+  if (e.target === this) closeQrScanModal();
+});
+
+document.getElementById('btnQrStartCam')?.addEventListener('click', startQrCamera);
+
+document.getElementById('btnQrPickFile')?.addEventListener('click', function() {
+  document.getElementById('qrFileInput').click();
+});
+
+document.getElementById('qrFileInput')?.addEventListener('change', function(e) {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  stopQrCamera();
+  const st = document.getElementById('qrScanStatus');
+  st.innerText = t('qr_decoding');
+
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  img.onload = async function() {
+    URL.revokeObjectURL(url);
+    try {
+      const maxSide = 1024;
+      const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(img.width * scale));
+      canvas.height = Math.max(1, Math.round(img.height * scale));
+      canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+      const text = await decodeCanvasToMass(canvas);
+      if (text) {
+        await importMassFromQrText(text);
+      } else {
+        st.innerText = t('qr_bad');
+      }
+    } catch (err) {
+      st.innerText = t('qr_bad');
+    }
+  };
+  img.onerror = function() {
+    URL.revokeObjectURL(url);
+    st.innerText = t('qr_bad');
+  };
+  img.src = url;
+});
+
+document.addEventListener('visibilitychange', function() {
+  if (document.hidden && qrCamStream) stopQrCamera();
+});
+
+async function openExternalUrl(url) {
+  if (!url) return;
+  const r = await api('/api/open-url', {method:'POST', body:JSON.stringify({url: url})});
+  if (!r.ok) showToast(await r.text());
+}
+
+async function checkUpdates(silent) {
+  const lbl = document.getElementById('updStatusLabel');
+  const btn = document.getElementById('btnCheckUpd');
+  const dlBtn = document.getElementById('btnUpdDownload');
+  if (!silent) {
+    if (btn) btn.disabled = true;
+    if (lbl) lbl.innerText = t('set_upd_checking');
+  }
+  try {
+    const r = await api('/api/update/check');
+    if (!r.ok) {
+      if (!silent && lbl) lbl.innerText = t('set_upd_err');
+      return;
+    }
+    const info = await r.json();
+    if (info.has_update) {
+      latestUpdateUrl = info.url || '';
+      const msg = t('set_upd_avail') + info.latest;
+      if (lbl) lbl.innerText = msg;
+      if (dlBtn) dlBtn.style.display = '';
+      const bar = document.getElementById('updBar');
+      const barMsg = document.getElementById('updBarMsg');
+      if (bar && barMsg) {
+        barMsg.innerText = 'KEXE · ' + msg;
+        bar.classList.add('show');
+      }
+    } else {
+      if (dlBtn) dlBtn.style.display = 'none';
+      if (!silent && lbl) lbl.innerText = t('set_upd_latest') + ' (v' + info.current + ')';
+    }
+  } catch (e) {
+    if (!silent && lbl) lbl.innerText = t('set_upd_err');
+  } finally {
+    if (!silent && btn) btn.disabled = false;
+  }
+}
+
+document.getElementById('btnCheckUpd')?.addEventListener('click', function() { checkUpdates(false); });
+document.getElementById('btnUpdDownload')?.addEventListener('click', function() { openExternalUrl(latestUpdateUrl); });
+document.getElementById('btnUpdBarOpen')?.addEventListener('click', function() { openExternalUrl(latestUpdateUrl); });
+document.getElementById('btnUpdBarClose')?.addEventListener('click', function() {
+  document.getElementById('updBar')?.classList.remove('show');
+});
+
+setTimeout(function() { checkUpdates(true); }, 4000);

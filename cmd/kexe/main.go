@@ -46,6 +46,7 @@ func main() {
 	if err != nil {
 		os.Exit(1)
 	}
+	startWindowsNetWatcher(app)
 
 	w.SetTitle(windowTitle())
 	w.SetSize(440, 700, webview.HintMin)

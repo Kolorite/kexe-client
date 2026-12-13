@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,10 +15,16 @@ import (
 )
 
 const (
-	Version     = "1.0.7-SK"
+	Version     = "1.1.0-SK"
 	maxDNSCache = 4096
 	maxIPMap    = 8192
+
+	dnsTypeA     = 1
+	dnsTypeAAAA  = 28
+	dnsTypeHTTPS = 65
 )
+
+var ErrVPNInactive = errors.New("vpn inactive")
 
 var DefaultDoH = []string{
 	"https://dns.google/resolve",
@@ -169,20 +176,35 @@ func (r *Resolver) remember(host string, ips []string) {
 	r.mu.Unlock()
 }
 
-func (r *Resolver) queryTunnelDNSRaw(query []byte) []byte {
+func isVPNInactiveErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrVPNInactive) || strings.Contains(strings.ToLower(err.Error()), "vpn inactive")
+}
+
+// queryTunnelDNSRaw sends a raw DNS packet through MASS.
+// Returns (response, tunnelActive). When tunnelActive is true, callers MUST NOT leak to direct DoH.
+func (r *Resolver) queryTunnelDNSRaw(query []byte) ([]byte, bool) {
 	r.mu.RLock()
 	dialFn := r.dialTunnelUDP
 	r.mu.RUnlock()
 	if dialFn == nil {
-		return nil
+		return nil, false
 	}
 
+	tunnelActive := false
 	for _, resolverAddr := range []string{"udp://1.1.1.1:53", "udp://8.8.8.8:53"} {
 		conn, err := dialFn(resolverAddr)
 		if err != nil {
+			if isVPNInactiveErr(err) {
+				return nil, false
+			}
+			tunnelActive = true
 			continue
 		}
-		_ = conn.SetDeadline(time.Now().Add(2000 * time.Millisecond))
+		tunnelActive = true
+		_ = conn.SetDeadline(time.Now().Add(2500 * time.Millisecond))
 
 		pkt := make([]byte, 2+len(query))
 		binary.BigEndian.PutUint16(pkt[:2], uint16(len(query)))
@@ -208,9 +230,9 @@ func (r *Resolver) queryTunnelDNSRaw(query []byte) []byte {
 			continue
 		}
 		_ = conn.Close()
-		return resp
+		return resp, true
 	}
-	return nil
+	return nil, tunnelActive
 }
 
 func (r *Resolver) queryDirectUDPRaw(query []byte) []byte {
@@ -240,7 +262,7 @@ func (r *Resolver) queryDirectUDPRaw(query []byte) []byte {
 	return nil
 }
 
-func (r *Resolver) resolveViaDoH(host string) string {
+func (r *Resolver) resolveViaDoH(host string, storeCache bool) string {
 	r.mu.RLock()
 	endpoints := append([]string(nil), r.urls...)
 	cl := r.client
@@ -248,11 +270,32 @@ func (r *Resolver) resolveViaDoH(host string) string {
 
 	for _, ep := range endpoints {
 		if ip := r.queryOneDoH(cl, ep, host); ip != "" {
-			r.remember(host, []string{ip})
+			if storeCache {
+				r.remember(host, []string{ip})
+			}
 			return ip
 		}
 	}
 	return ""
+}
+
+// ResolveDirectIP resolves an IPv4 address strictly via direct ISP DNS (used by LVES+ reachability probe).
+func (r *Resolver) ResolveDirectIP(host string) string {
+	if net.ParseIP(host) != nil {
+		return host
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if ip, ok := bootstrapDoH[host]; ok {
+		return ip
+	}
+
+	q := buildSimpleAQuery(host)
+	if resp := r.queryDirectUDPRaw(q); len(resp) >= 12 {
+		if ips := extractARecords(resp); len(ips) > 0 {
+			return ips[0]
+		}
+	}
+	return r.resolveViaDoH(host, false)
 }
 
 func (r *Resolver) ResolveIP(host string) string {
@@ -282,17 +325,22 @@ func (r *Resolver) ResolveIP(host string) string {
 				return ips[0]
 			}
 		}
-	} else {
-		q := buildSimpleAQuery(host)
-		if resp := r.queryTunnelDNSRaw(q); len(resp) >= 12 {
-			if ips := extractARecords(resp); len(ips) > 0 {
-				r.remember(host, ips)
-				return ips[0]
-			}
-		}
+		return r.resolveViaDoH(host, true)
 	}
 
-	return r.resolveViaDoH(host)
+	q := buildSimpleAQuery(host)
+	resp, tunnelActive := r.queryTunnelDNSRaw(q)
+	if len(resp) >= 12 {
+		if ips := extractARecords(resp); len(ips) > 0 {
+			r.remember(host, ips)
+			return ips[0]
+		}
+	}
+	if tunnelActive {
+		// Never leak non-direct DNS to ISP DoH while VPN is active.
+		return ""
+	}
+	return r.resolveViaDoH(host, true)
 }
 
 func (r *Resolver) queryOneDoH(cl *http.Client, endpoint, host string) string {
@@ -320,7 +368,7 @@ func (r *Resolver) queryOneDoH(cl *http.Client, endpoint, host string) string {
 	}
 
 	for _, ans := range parsed.Answer {
-		if ans.Type == 1 && net.ParseIP(ans.Data) != nil {
+		if ans.Type == dnsTypeA && net.ParseIP(ans.Data) != nil {
 			return ans.Data
 		}
 	}
@@ -351,51 +399,75 @@ func (r *Resolver) HandleRawDNS(query []byte) []byte {
 	if qName == "" {
 		return buildEmptyDNSReply(query, 12, 3)
 	}
-	if qType != 1 {
+	// Block AAAA (IPv6 leak) and HTTPS/SVCB (QUIC/H3 alt-svc hints), allow A, TXT, SRV, MX, PTR, etc.
+	if qType == dnsTypeAAAA || qType == dnsTypeHTTPS {
 		return buildEmptyDNSReply(query, endIdx, 0)
 	}
 
 	qNameLow := strings.ToLower(strings.TrimSuffix(qName, "."))
 
-	// Return cached A record immediately while valid.
 	r.mu.RLock()
 	ent, hasCached := r.cache[qNameLow]
 	isDirFn := r.isDirectHost
 	r.mu.RUnlock()
-	if hasCached && time.Now().Before(ent.expiresAt) {
+
+	if qType == dnsTypeA && hasCached && time.Now().Before(ent.expiresAt) {
 		if ip := net.ParseIP(ent.ip).To4(); ip != nil {
 			return buildAReply(query, endIdx, ip)
 		}
 	}
 
-	if isDirFn != nil && isDirFn(qNameLow) {
-		// Direct-listed domains resolve over local UDP DNS.
-		if resp := r.queryDirectUDPRaw(query); len(resp) >= 12 {
-			if ips := extractARecords(resp); len(ips) > 0 {
-				r.remember(qNameLow, ips)
-			}
-			return resp
-		}
-	} else {
-		// Route all other DNS queries inside the encrypted MASS tunnel.
-		if resp := r.queryTunnelDNSRaw(query); len(resp) >= 12 {
-			if ips := extractARecords(resp); len(ips) > 0 {
-				r.remember(qNameLow, ips)
-			}
-			return resp
-		}
-	}
+	isDirect := isDirFn != nil && isDirFn(qNameLow)
 
-	// Fallback to DoH if primary resolvers fail.
-	ipStr := r.resolveViaDoH(qNameLow)
-	ip := net.ParseIP(ipStr).To4()
-	if ip == nil {
+	if isDirect {
+		if resp := r.queryDirectUDPRaw(query); len(resp) >= 12 {
+			if qType == dnsTypeA {
+				if ips := extractARecords(resp); len(ips) > 0 {
+					r.remember(qNameLow, ips)
+				}
+			}
+			return resp
+		}
+		if qType == dnsTypeA {
+			if ip := net.ParseIP(r.resolveViaDoH(qNameLow, true)).To4(); ip != nil {
+				return buildAReply(query, endIdx, ip)
+			}
+		}
 		return buildEmptyDNSReply(query, endIdx, 2)
 	}
-	return buildAReply(query, endIdx, ip)
+
+	// Non-direct queries go strictly inside the encrypted MASS tunnel.
+	resp, tunnelActive := r.queryTunnelDNSRaw(query)
+	if len(resp) >= 12 {
+		if qType == dnsTypeA {
+			if ips := extractARecords(resp); len(ips) > 0 {
+				r.remember(qNameLow, ips)
+			}
+		}
+		return resp
+	}
+
+	if tunnelActive {
+		// Prevent ISP DNS leak on tunnel timeout: return SERVFAIL instead of falling back to direct DoH.
+		return buildEmptyDNSReply(query, endIdx, 2)
+	}
+
+	// VPN is inactive: safe to fall back to local DoH / UDP.
+	if qType == dnsTypeA {
+		if ip := net.ParseIP(r.resolveViaDoH(qNameLow, true)).To4(); ip != nil {
+			return buildAReply(query, endIdx, ip)
+		}
+	} else if directResp := r.queryDirectUDPRaw(query); len(directResp) >= 12 {
+		return directResp
+	}
+	return buildEmptyDNSReply(query, endIdx, 2)
 }
 
 func buildSimpleAQuery(host string) []byte {
+	return buildSimpleQuery(host, dnsTypeA)
+}
+
+func buildSimpleQuery(host string, qType uint16) []byte {
 	q := []byte{0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
 	for _, part := range strings.Split(host, ".") {
 		if len(part) == 0 || len(part) > 63 {
@@ -404,7 +476,7 @@ func buildSimpleAQuery(host string) []byte {
 		q = append(q, byte(len(part)))
 		q = append(q, []byte(part)...)
 	}
-	q = append(q, 0x00, 0x00, 0x01, 0x00, 0x01)
+	q = append(q, 0x00, byte(qType>>8), byte(qType), 0x00, 0x01)
 	return q
 }
 
@@ -456,7 +528,7 @@ func extractARecords(pkt []byte) []string {
 		if off+rdLen > len(pkt) {
 			break
 		}
-		if rType == 1 && rClass == 1 && rdLen == 4 {
+		if rType == dnsTypeA && rClass == 1 && rdLen == 4 {
 			ips = append(ips, net.IP(pkt[off:off+4]).String())
 		}
 		off += rdLen

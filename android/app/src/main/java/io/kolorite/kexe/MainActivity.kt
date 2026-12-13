@@ -13,6 +13,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -26,11 +27,13 @@ class MainActivity : Activity() {
         private const val REQ_VPN_PERM = 1001
         private const val REQ_FILE_CHOOSER = 1002
         private const val REQ_POST_NOTIF = 1003
+        private const val REQ_CAMERA_PERM = 1004
     }
 
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingCameraPerm: PermissionRequest? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -62,6 +65,7 @@ class MainActivity : Activity() {
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
             settings.setSupportZoom(false)
+            settings.mediaPlaybackRequiresUserGesture = false
             overScrollMode = View.OVER_SCROLL_NEVER
 
             webViewClient = object : WebViewClient() {
@@ -72,6 +76,24 @@ class MainActivity : Activity() {
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest?) {
+                    if (request == null) return
+                    val wantsVideo = request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)
+                    if (!wantsVideo) {
+                        request.deny()
+                        return
+                    }
+                    runOnUiThread {
+                        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                            request.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+                        } else {
+                            pendingCameraPerm?.deny()
+                            pendingCameraPerm = request
+                            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA_PERM)
+                        }
+                    }
+                }
+
                 override fun onShowFileChooser(
                     webView: WebView?,
                     callback: ValueCallback<Array<Uri>>?,
@@ -79,9 +101,10 @@ class MainActivity : Activity() {
                 ): Boolean {
                     filePathCallback?.onReceiveValue(null)
                     filePathCallback = callback
+                    val accept = fileChooserParams?.acceptTypes?.firstOrNull() ?: ""
                     val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
+                        type = if (accept.startsWith("image/")) "image/*" else "*/*"
                     }
                     try {
                         @Suppress("DEPRECATION")
@@ -118,6 +141,22 @@ class MainActivity : Activity() {
                 }
             }
         }.start()
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_CAMERA_PERM) {
+            val req = pendingCameraPerm
+            pendingCameraPerm = null
+            if (req != null) {
+                val ok = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                if (ok) {
+                    req.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+                } else {
+                    req.deny()
+                }
+            }
+        }
     }
 
     private fun applySystemBarsInsets() {
@@ -167,6 +206,16 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         KexeBridge.attachActivity(this)
+        if (::webView.isInitialized) {
+            webView.onResume()
+        }
+    }
+
+    override fun onPause() {
+        if (::webView.isInitialized) {
+            webView.onPause()
+        }
+        super.onPause()
     }
 
     @Deprecated("Using Activity API without AndroidX")
@@ -175,6 +224,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingCameraPerm?.deny()
+        pendingCameraPerm = null
         KexeBridge.detachActivity(this)
         super.onDestroy()
     }

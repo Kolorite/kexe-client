@@ -1,6 +1,7 @@
 package kexecore
 
 import (
+	"context"
 	"crypto/rand"
 	"embed"
 	"encoding/base64"
@@ -71,45 +72,62 @@ func (a *App) startLocalAPI() (string, error) {
 		a.cfgMu.RUnlock()
 
 		activePairs := 0
+		maccUDPActive := false
+		var maccUDPRx, maccFECRec, maccNacks uint64
 		a.poolMu.Lock()
 		curMirror := a.currentMirror
 		curEndpoint := a.currentEndpoint
+		curCipher := a.currentCipher
 		for i := 0; i < PoolSize; i++ {
 			if a.pool[i] != nil && a.pool[i].sess != nil && !a.pool[i].sess.IsClosed() {
 				activePairs++
+				if a.pool[i].sess.IsMACCActive() {
+					maccUDPActive = true
+				}
+				rx, fec, nk := a.pool[i].sess.MACCStats()
+				maccUDPRx += rx
+				maccFECRec += fec
+				maccNacks += nk
 			}
 		}
 		a.poolMu.Unlock()
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"platform":          a.plat.OS(),
-			"version":           Version,
-			"protocol_version":  ProtocolVersion,
-			"is_admin":          isAdmin,
-			"active":            a.vpnActive.Load(),
-			"mode":              c.Mode,
-			"theme":             c.Theme,
-			"lang":              c.Lang,
-			"autostart":         a.plat.IsAutoStartEnabled(),
-			"notifications":     c.Notifications,
-			"routing_preset":    c.RoutingPreset,
-			"pool_active":       activePairs,
-			"pool_size":         PoolSize,
-			"rotations":         a.rotationsCnt.Load(),
-			"ping_ms":           a.lastPingMs.Load(),
-			"tunneled":          a.tunneledCount.Load(),
-			"bypassed":          a.bypassedCount.Load(),
-			"active_profile_id": c.ActiveProfileID,
-			"profiles":          c.Profiles,
-			"doh_urls":          strings.Join(c.DoHURLs, ", "),
-			"lves_plus":         c.LvesPlus,
-			"force_direct":      strings.Join(c.ForceDirect, ", "),
-			"force_vpn":         strings.Join(c.ForceVPN, ", "),
-			"socks_addr":        c.SocksAddr,
-			"active_mirror":     curMirror,
-			"active_endpoint":   curEndpoint,
-			"error":             a.getErr(),
+			"platform":           a.plat.OS(),
+			"version":            Version,
+			"protocol_version":   ProtocolVersion,
+			"is_admin":           isAdmin,
+			"active":             a.vpnActive.Load(),
+			"mode":               c.Mode,
+			"theme":              c.Theme,
+			"lang":               c.Lang,
+			"autostart":          a.plat.IsAutoStartEnabled(),
+			"notifications":      c.Notifications,
+			"routing_preset":     c.RoutingPreset,
+			"pool_active":        activePairs,
+			"pool_size":          PoolSize,
+			"rotations":          a.rotationsCnt.Load(),
+			"ping_ms":            a.lastPingMs.Load(),
+			"tunneled":           a.tunneledCount.Load(),
+			"bypassed":           a.bypassedCount.Load(),
+			"active_profile_id":  c.ActiveProfileID,
+			"profiles":           c.Profiles,
+			"doh_urls":           strings.Join(c.DoHURLs, ", "),
+			"lves_plus":          c.LvesPlus,
+			"force_direct":       strings.Join(c.ForceDirect, ", "),
+			"force_vpn":          strings.Join(c.ForceVPN, ", "),
+			"excluded_apps":      append([]string{}, c.ExcludedApps...),
+			"app_split_mode":     c.AppSplitMode,
+			"socks_addr":         c.SocksAddr,
+			"active_mirror":      curMirror,
+			"active_endpoint":    curEndpoint,
+			"active_cipher":      curCipher,
+			"macc_udp_active":    maccUDPActive,
+			"macc_udp_rx":        maccUDPRx,
+			"macc_fec_recovered": maccFECRec,
+			"macc_nacks":         maccNacks,
+			"error":              a.getErr(),
 			"components": map[string]string{
 				"kexe":      Version,
 				"mass":      ProtocolVersion,
@@ -273,6 +291,8 @@ func (a *App) startLocalAPI() (string, error) {
 				a.cfg.Profiles = append(a.cfg.Profiles, p)
 			}
 			a.cfg.ActiveProfileID = p.ID
+			a.activePortIdx.Store(0)
+			a.activeMirrorIdx.Store(0)
 			saveConfig(a.configFilePath, a.cfg)
 			a.cfgMu.Unlock()
 			if a.vpnActive.Load() {
@@ -283,7 +303,7 @@ func (a *App) startLocalAPI() (string, error) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-		mux.HandleFunc("/api/deploy/uninstall", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/api/deploy/uninstall", func(w http.ResponseWriter, r *http.Request) {
 		if !a.requirePost(w, r) {
 			return
 		}
@@ -413,6 +433,8 @@ func (a *App) startLocalAPI() (string, error) {
 		for _, p := range a.cfg.Profiles {
 			if p.ID == req.ID {
 				a.cfg.ActiveProfileID = req.ID
+				a.activePortIdx.Store(0)
+				a.activeMirrorIdx.Store(0)
 				saveConfig(a.configFilePath, a.cfg)
 				break
 			}
@@ -458,6 +480,8 @@ func (a *App) startLocalAPI() (string, error) {
 			p.ID = newID()
 			a.cfg.Profiles = append(a.cfg.Profiles, p)
 			a.cfg.ActiveProfileID = p.ID
+			a.activePortIdx.Store(0)
+			a.activeMirrorIdx.Store(0)
 		}
 		saveConfig(a.configFilePath, a.cfg)
 		isActiveEdited := a.cfg.ActiveProfileID == p.ID
@@ -492,8 +516,12 @@ func (a *App) startLocalAPI() (string, error) {
 		if a.cfg.ActiveProfileID == req.ID {
 			if len(a.cfg.Profiles) > 0 {
 				a.cfg.ActiveProfileID = a.cfg.Profiles[0].ID
+				a.activePortIdx.Store(0)
+				a.activeMirrorIdx.Store(0)
 			} else {
 				a.cfg.ActiveProfileID = ""
+				a.activePortIdx.Store(0)
+				a.activeMirrorIdx.Store(0)
 			}
 			if a.vpnActive.Load() {
 				go a.disconnectMASS()
@@ -543,6 +571,8 @@ func (a *App) startLocalAPI() (string, error) {
 		a.cfgMu.Lock()
 		a.cfg.Profiles = append(a.cfg.Profiles, p)
 		a.cfg.ActiveProfileID = p.ID
+		a.activePortIdx.Store(0)
+		a.activeMirrorIdx.Store(0)
 		saveConfig(a.configFilePath, a.cfg)
 		a.cfgMu.Unlock()
 
@@ -579,6 +609,99 @@ func (a *App) startLocalAPI() (string, error) {
 		_, _ = w.Write([]byte(uri))
 	})
 
+	mux.HandleFunc("/api/profile/qr", func(w http.ResponseWriter, r *http.Request) {
+		if !a.checkAuth(w, r) {
+			return
+		}
+		id := r.URL.Query().Get("id")
+		a.cfgMu.RLock()
+		var target *Profile
+		for i := range a.cfg.Profiles {
+			if a.cfg.Profiles[i].ID == id {
+				cp := a.cfg.Profiles[i]
+				cp.ID = ""
+				target = &cp
+				break
+			}
+		}
+		a.cfgMu.RUnlock()
+		if target == nil {
+			http.Error(w, a.Tr("Профиль не найден", "Profile not found"), 404)
+			return
+		}
+		b, _ := json.Marshal(target)
+		uri := "mass://" + base64.RawURLEncoding.EncodeToString(b)
+		dataURL, err := generateQRDataURL(uri)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{
+			"name":     target.Name,
+			"uri":      uri,
+			"data_url": dataURL,
+		})
+	})
+
+	mux.HandleFunc("/api/qr/decode", func(w http.ResponseWriter, r *http.Request) {
+		if !a.requirePost(w, r) {
+			return
+		}
+		text, err := decodeQRImage(r.Body)
+		if err != nil {
+			http.Error(w, a.Tr("QR-код не распознан", "QR code not recognized"), 422)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"text": text})
+	})
+
+	mux.HandleFunc("/api/update/check", func(w http.ResponseWriter, r *http.Request) {
+		if !a.checkAuth(w, r) {
+			return
+		}
+		var dialCtx func(ctx context.Context, network, addr string) (net.Conn, error)
+		if a.vpnActive.Load() {
+			dialCtx = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return a.getStream(addr)
+			}
+		}
+		info, err := checkGithubUpdate(Version, dialCtx)
+		if err != nil && dialCtx != nil {
+			// Fallback to direct if tunnel stream failed transiently.
+			info, err = checkGithubUpdate(Version, nil)
+		}
+		if err != nil {
+			http.Error(w, a.Tr("Не удалось проверить обновления", "Failed to check updates"), 502)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(info)
+	})
+
+	mux.HandleFunc("/api/open-url", func(w http.ResponseWriter, r *http.Request) {
+		if !a.requirePost(w, r) {
+			return
+		}
+		var req struct {
+			URL string `json:"url"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if !isAllowedExternalURL(req.URL) {
+			http.Error(w, "forbidden url", 403)
+			return
+		}
+		if err := a.plat.OpenURL(req.URL); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
 	mux.HandleFunc("/api/settings/preset", func(w http.ResponseWriter, r *http.Request) {
 		if !a.requirePost(w, r) {
 			return
@@ -597,6 +720,7 @@ func (a *App) startLocalAPI() (string, error) {
 		fd, fv := presetRules(req.Preset)
 		a.cfgMu.Lock()
 		a.cfg.RoutingPreset = req.Preset
+		a.cfg.PresetVersion = CurrentPresetVersion
 		a.cfg.ForceDirect = fd
 		a.cfg.ForceVPN = fv
 		saveConfig(a.configFilePath, a.cfg)
@@ -633,6 +757,7 @@ func (a *App) startLocalAPI() (string, error) {
 		a.cfg.LvesPlus = req.LvesPlus
 		a.cfg.ForceDirect = splitClean(req.ForceDirect)
 		a.cfg.ForceVPN = splitClean(req.ForceVPN)
+		a.cfg.PresetVersion = CurrentPresetVersion
 		if req.Preset == "ru" || req.Preset == "global" || req.Preset == "custom" {
 			a.cfg.RoutingPreset = req.Preset
 		} else {
@@ -655,6 +780,62 @@ func (a *App) startLocalAPI() (string, error) {
 		a.router.ClearCache()
 		a.addLog("LVES+", "Probe and DNS cache cleared", "sys", false)
 		w.WriteHeader(http.StatusOK)
+	})
+
+	mux.HandleFunc("/api/apps", func(w http.ResponseWriter, r *http.Request) {
+		if !a.checkAuth(w, r) {
+			return
+		}
+		apps, err := a.plat.ListInstalledApps()
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if apps == nil {
+			apps = []AppInfo{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(apps)
+	})
+
+	mux.HandleFunc("/api/apps/excluded", func(w http.ResponseWriter, r *http.Request) {
+		if !a.requirePost(w, r) {
+			return
+		}
+		var req struct {
+			Packages []string `json:"packages"`
+			Mode     string   `json:"mode"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		mode := "exclude"
+		if req.Mode == "include" {
+			mode = "include"
+		}
+		seen := make(map[string]bool)
+		clean := make([]string, 0, len(req.Packages))
+		for _, pkg := range req.Packages {
+			p := strings.TrimSpace(pkg)
+			if p == "" || seen[p] {
+				continue
+			}
+			seen[p] = true
+			clean = append(clean, p)
+		}
+		a.cfgMu.Lock()
+		a.cfg.ExcludedApps = clean
+		a.cfg.AppSplitMode = mode
+		saveConfig(a.configFilePath, a.cfg)
+		a.cfgMu.Unlock()
+
+		a.addLog("POLNUG", a.Tr("Исключения приложений обновлены", "Excluded apps updated"), "sys", false)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"count":          len(clean),
+			"need_reconnect": a.vpnActive.Load(),
+		})
 	})
 
 	mux.HandleFunc("/api/logs", func(w http.ResponseWriter, r *http.Request) {
@@ -717,6 +898,14 @@ func (a *App) startLocalAPI() (string, error) {
 	})
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host != "127.0.0.1" && host != "localhost" {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
 		data, err := webFS.ReadFile("web/index.html")
 		if err != nil {
 			http.NotFound(w, r)

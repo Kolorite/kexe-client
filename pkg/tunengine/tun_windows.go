@@ -54,9 +54,20 @@ type Engine struct {
 	physIfIndex   uint32
 	physIP        net.IP
 	bypassIP      string
+	sendMu        sync.Mutex
 	ctx           context.Context
 	cancel        context.CancelFunc
 	stopOnce      sync.Once
+}
+
+func (e *Engine) sendPacket(raw []byte) {
+	e.sendMu.Lock()
+	out, err := e.session.AllocateSendPacket(len(raw))
+	if err == nil {
+		copy(out, raw)
+		e.session.SendPacket(out)
+	}
+	e.sendMu.Unlock()
 }
 
 func preloadWintunDLL() {
@@ -238,7 +249,11 @@ func StartWithInterface(
 	postWG.Add(3)
 	go func() {
 		defer postWG.Done()
+		_ = runNetsh("interface", "ip", "set", "interface", "interface="+AdapterName, "metric=1")
 		_ = runNetsh("interface", "ip", "set", "dns", "name="+AdapterName, "static", TunGateway, "primary")
+		_ = runNetsh("interface", "ipv6", "set", "address", "interface="+AdapterName, "address=fd00:10:88::2", "store=active")
+		_ = runNetsh("interface", "ipv6", "add", "route", "prefix=::/1", "interface="+AdapterName, "metric=1", "store=active")
+		_ = runNetsh("interface", "ipv6", "add", "route", "prefix=8000::/1", "interface="+AdapterName, "metric=1", "store=active")
 	}()
 	go func() {
 		defer postWG.Done()
@@ -282,11 +297,7 @@ func StartWithInterface(
 
 	go eng.pumpTunToStack()
 	go eng.gvisorCore.pumpOutbound(eng.ctx, func(raw []byte) {
-		out, err := eng.session.AllocateSendPacket(len(raw))
-		if err == nil {
-			copy(out, raw)
-			eng.session.SendPacket(out)
-		}
+		eng.sendPacket(raw)
 	})
 
 	postWG.Wait()
@@ -309,7 +320,15 @@ func (e *Engine) pumpTunToStack() {
 		if err != nil {
 			return
 		}
-		e.gvisorCore.injectIPv4(pkt)
+		if len(pkt) > 0 && (pkt[0]>>4) == 6 {
+			if rej := buildIPv6Reject(pkt); len(rej) > 0 {
+				e.sendPacket(rej)
+			}
+		} else if rej := buildIPv4QUICReject(pkt); len(rej) > 0 {
+			e.sendPacket(rej)
+		} else {
+			e.gvisorCore.injectIPv4(pkt)
+		}
 		e.session.ReleaseReceivePacket(pkt)
 	}
 }
@@ -326,6 +345,8 @@ func (e *Engine) Stop() {
 		go func() {
 			defer wg.Done()
 			runRoute("delete", "128.0.0.0", "mask", "128.0.0.0", TunGateway)
+			_ = runNetsh("interface", "ipv6", "delete", "route", "prefix=::/1", "interface="+AdapterName)
+			_ = runNetsh("interface", "ipv6", "delete", "route", "prefix=8000::/1", "interface="+AdapterName)
 		}()
 		if e.bypassIP != "" {
 			wg.Add(1)

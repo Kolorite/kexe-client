@@ -11,6 +11,8 @@ import (
 	"kexe-client/pkg/lves"
 )
 
+const CurrentPresetVersion = 2
+
 type Profile struct {
 	ID          string `json:"id"`
 	Name        string `json:"name"`
@@ -41,11 +43,14 @@ type Config struct {
 	AutoStart       bool      `json:"autostart"`
 	Notifications   bool      `json:"notifications"`
 	RoutingPreset   string    `json:"routing_preset"`
+	PresetVersion   int       `json:"preset_version,omitempty"`
 	SocksAddr       string    `json:"socks_addr"`
 	DoHURLs         []string  `json:"doh_urls"`
 	LvesPlus        bool      `json:"lves_plus"`
 	ForceDirect     []string  `json:"force_direct"`
 	ForceVPN        []string  `json:"force_vpn"`
+	ExcludedApps    []string  `json:"excluded_apps,omitempty"`
+	AppSplitMode    string    `json:"app_split_mode,omitempty"`
 }
 
 func presetRules(preset string) ([]string, []string) {
@@ -61,13 +66,21 @@ func presetRules(preset string) ([]string, []string) {
 			"sberbank.ru", "tbank.ru", "alfabank.ru", "vtb.ru",
 			"gosuslugi.ru", "avito.ru",
 		}, []string{
-			"googlevideo.com", "youtube.com", "ytimg.com", "ggpht.com", "youtu.be",
+			"googlevideo.com", "youtube.com", "youtubei.googleapis.com", "ytimg.com", "ggpht.com", "youtu.be",
+			"gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+			"google.com", "googleapis.com", "gstatic.com", "googleusercontent.com", "gvt1.com", "gvt2.com",
+			"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+			"claude.ai", "anthropic.com", "perplexity.ai",
 			"instagram.com", "cdninstagram.com", "fbcdn.net",
 			"discord.com", "discord.gg", "discordapp.com", "discordapp.net", "discord.media",
 			"tiktok.com", "tiktokv.com", "tiktokcdn.com", "tiktokcdn-eu.com",
 			"twitch.tv", "ttvnw.net", "jtvnw.net",
 			"x.com", "twitter.com", "twimg.com",
 			"sndcdn.com", "scdn.co",
+			"whatsapp.com", "whatsapp.net",
+			"t.me", "telegram.org", "telegram.me", "tdesktop.com", "telegra.ph",
+			"91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.20.0/22", "91.108.56.0/22",
+			"149.154.160.0/20", "91.105.192.0/23", "185.76.151.0/24",
 		}
 	default:
 		return []string{}, []string{}
@@ -119,11 +132,14 @@ func loadConfig(path string, plat Platform) Config {
 		AutoStart:       false,
 		Notifications:   true,
 		RoutingPreset:   "",
+		PresetVersion:   0,
 		SocksAddr:       "127.0.0.1:1080",
 		DoHURLs:         lves.DefaultDoH,
 		LvesPlus:        true,
 		ForceDirect:     []string{},
 		ForceVPN:        []string{},
+		ExcludedApps:    []string{},
+		AppSplitMode:    "exclude",
 	}
 
 	data, err := os.ReadFile(path)
@@ -163,12 +179,22 @@ func loadConfig(path string, plat Platform) Config {
 			def.RoutingPreset = "global"
 		}
 		def.ForceDirect, def.ForceVPN = presetRules(def.RoutingPreset)
-	} else if def.RoutingPreset == "ru" && len(def.ForceVPN) == 0 {
-		_, def.ForceVPN = presetRules("ru")
-	} else if def.RoutingPreset == "ru" && len(def.ForceVPN) == 0 {
-		_, def.ForceVPN = presetRules("ru")
-	} else if def.RoutingPreset == "ru" && len(def.ForceVPN) == 0 {
-		_, def.ForceVPN = presetRules("ru")
+		def.PresetVersion = CurrentPresetVersion
+	} else if def.RoutingPreset == "ru" && def.PresetVersion < CurrentPresetVersion {
+		_, ruVPN := presetRules("ru")
+		have := make(map[string]bool, len(def.ForceVPN))
+		for _, item := range def.ForceVPN {
+			have[strings.ToLower(strings.TrimSpace(item))] = true
+		}
+		for _, item := range ruVPN {
+			if !have[strings.ToLower(item)] {
+				def.ForceVPN = append(def.ForceVPN, item)
+			}
+		}
+		def.PresetVersion = CurrentPresetVersion
+	}
+	if def.AppSplitMode != "include" {
+		def.AppSplitMode = "exclude"
 	}
 
 	if len(def.Profiles) == 0 {

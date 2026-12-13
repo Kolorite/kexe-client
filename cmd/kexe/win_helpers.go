@@ -4,11 +4,11 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -96,20 +96,29 @@ func restartAsAdmin() error {
 }
 
 func setWindowsProxy(enable bool, proxyAddr string) {
-	regPath := `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-	if enable {
-		c1 := exec.Command("reg", "add", regPath, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f")
-		c1.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		_ = c1.Run()
-
-		c2 := exec.Command("reg", "add", regPath, "/v", "ProxyServer", "/t", "REG_SZ", "/d", "socks="+proxyAddr, "/f")
-		c2.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		_ = c2.Run()
-	} else {
-		c := exec.Command("reg", "add", regPath, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f")
-		c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-		_ = c.Run()
+	const regPath = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	k, err := registry.OpenKey(registry.CURRENT_USER, regPath, registry.SET_VALUE)
+	if err == nil {
+		if enable {
+			_ = k.SetDWordValue("ProxyEnable", 1)
+			_ = k.SetStringValue("ProxyServer", "socks="+proxyAddr)
+		} else {
+			_ = k.SetDWordValue("ProxyEnable", 0)
+		}
+		_ = k.Close()
 	}
 	_, _, _ = procInternetSetOption.Call(0, 39, 0, 0)
 	_, _, _ = procInternetSetOption.Call(0, 37, 0, 0)
+}
+
+func openExternalURL(rawURL string) error {
+	verbPtr, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	urlPtr, err := syscall.UTF16PtrFromString(rawURL)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, verbPtr, urlPtr, nil, nil, 1)
 }

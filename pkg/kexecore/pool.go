@@ -17,24 +17,60 @@ import (
 )
 
 type managedSplitPair struct {
-	id        int
-	upSC      *vesus.StealthConn
-	downSC    *vesus.StealthConn
-	sess      *massproto.SplitSession
-	createdAt time.Time
-	maxAge    time.Duration
-	maxBytes  uint64
-	active    atomic.Int64
+	id            int
+	upSC          *vesus.StealthConn
+	downSC        *vesus.StealthConn
+	sess          *massproto.SplitSession
+	cipher        string
+	createdAt     time.Time
+	minAge        time.Duration
+	maxAge        time.Duration
+	maxBytes      uint64
+	lastPing      atomic.Int64
+	pingFails     atomic.Int32
+	active        atomic.Int64
+	sampleAt      time.Time
+	sampleBytes   uint64
+	txBytesPerSec int64
+}
+
+func (mp *managedSplitPair) totalBytes() uint64 {
+	var total uint64
+	if mp.upSC != nil {
+		total += mp.upSC.BytesTransferred()
+	}
+	if mp.downSC != nil {
+		total += mp.downSC.BytesTransferred()
+	}
+	if mp.sess != nil {
+		udpRx, _, _ := mp.sess.MACCStats()
+		total += udpRx
+	}
+	return total
+}
+
+func (mp *managedSplitPair) isIdle() bool {
+	if mp.active.Load() > 0 {
+		return false
+	}
+	if mp.sess == nil {
+		return true
+	}
+	return time.Since(mp.sess.LastTraffic()) > 60*time.Second
 }
 
 func (mp *managedSplitPair) shouldRotate() bool {
 	if mp.sess == nil || mp.sess.IsClosed() {
 		return true
 	}
-	if time.Since(mp.createdAt) >= mp.maxAge {
+	if mp.isIdle() {
+		return false
+	}
+	age := time.Since(mp.createdAt)
+	if age >= mp.maxAge {
 		return true
 	}
-	if mp.upSC.BytesTransferred()+mp.downSC.BytesTransferred() >= mp.maxBytes {
+	if age >= mp.minAge && mp.totalBytes() >= mp.maxBytes {
 		return true
 	}
 	return false
@@ -91,25 +127,6 @@ func (a *App) getOutboundUDPDialer(targetAddr string) *net.Dialer {
 		return d
 	}
 	return &net.Dialer{Timeout: 4 * time.Second}
-}
-
-func (a *App) dialHalfChannel(prof Profile, role byte, pairID [16]byte) (*vesus.StealthConn, error) {
-	d := a.getOutboundDialer(prof.Server)
-	tlsConn, sessionSeed, err := vesus.DialMESSTLS(d, prof.Server, prof.SNI, prof.Fingerprint, prof.Secret)
-	if err != nil {
-		return nil, err
-	}
-	sc, err := vesus.NewStealthConn(tlsConn, prof.Secret, sessionSeed, false)
-	if err != nil {
-		_ = tlsConn.Close()
-		return nil, err
-	}
-	sc.SetPacing(prof.Pacing)
-	if err := massproto.WritePairHeader(sc, role, pairID); err != nil {
-		_ = sc.Close()
-		return nil, err
-	}
-	return sc, nil
 }
 
 func parseMirrors(sni string) []string {
@@ -201,72 +218,85 @@ func (a *App) recordDialFail() time.Duration {
 	return wait
 }
 
-func (a *App) dialOneSplitPairExact(slot int, prof Profile, endpoint, mirror string) (*managedSplitPair, error) {
-	tryProf := prof
-	tryProf.Server = endpoint
-	tryProf.SNI = mirror
+func (a *App) dialOneMACCChannelExact(slot int, prof Profile, endpoint, mirror string, waitUDP bool) (*managedSplitPair, error) {
+	d := a.getOutboundDialer(endpoint)
+	tlsConn, hsRes, err := vesus.DialMESSTLSv2(d, endpoint, mirror, prof.Fingerprint, prof.Secret)
+	if err != nil {
+		return nil, err
+	}
+	sc, err := vesus.NewStealthConnV2(tlsConn, prof.Secret, hsRes.SessionSeed, hsRes.ProtoVer, hsRes.Cipher, false)
+	if err != nil {
+		_ = tlsConn.Close()
+		return nil, err
+	}
+	sc.SetPacing(prof.Pacing)
 
 	var pairID [16]byte
 	_, _ = rand.Read(pairID[:])
+	var connID [8]byte
+	copy(connID[:], pairID[:8])
 
-	var upSC, downSC *vesus.StealthConn
-	var upErr, downErr error
-
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		upSC, upErr = a.dialHalfChannel(tryProf, massproto.RoleUplink, pairID)
-	}()
-	go func() {
-		defer wg.Done()
-		if slot > 0 {
-			time.Sleep(60 * time.Millisecond)
-		}
-		downSC, downErr = a.dialHalfChannel(tryProf, massproto.RoleDownlink, pairID)
-	}()
-	wg.Wait()
-
-	if upErr != nil || downErr != nil {
-		if upSC != nil {
-			_ = upSC.Close()
-		}
-		if downSC != nil {
-			_ = downSC.Close()
-		}
-		if upErr != nil {
-			return nil, upErr
-		}
-		return nil, downErr
+	if err := massproto.WritePairHeader(sc, massproto.RoleAsymmetric, pairID); err != nil {
+		_ = sc.Close()
+		return nil, err
 	}
 
-	upSC.StartMutualCover()
-	downSC.StartMutualCover()
-	sess := massproto.NewSplitSession(upSC, downSC, nil)
-
-	if slot == 0 {
-		go func(s *massproto.SplitSession) {
-			if rtt, err := s.Ping(3 * time.Second); err == nil {
-				a.lastPingMs.Store(rtt.Milliseconds())
-			}
-		}(sess)
+	maccKeys, err := vesus.DeriveMACCKeys(prof.Secret, hsRes.SessionSeed, hsRes.Cipher)
+	if err != nil {
+		_ = sc.Close()
+		return nil, err
 	}
 
-	ageSec := 900 + vesus.RandInt(600)
-	limitMB := uint64(300 + vesus.RandInt(200))
+	ud := a.getOutboundUDPDialer(endpoint)
+	udpConn, uerr := ud.Dial("udp4", endpoint)
+	if uerr != nil {
+		udpConn, _ = ud.Dial("udp", endpoint)
+	}
 
-	return &managedSplitPair{
+	sc.StartMutualCover()
+	sess := massproto.NewAsymmetricClientSession(sc, udpConn, connID, maccKeys, nil)
+
+	if waitUDP && udpConn != nil {
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for !sess.IsMACCActive() && !sess.IsClosed() && time.Now().Before(deadline) {
+			time.Sleep(15 * time.Millisecond)
+		}
+	}
+
+	go func(s *massproto.SplitSession) {
+		if rtt, perr := s.Ping(6 * time.Second); perr == nil {
+			a.lastPingMs.Store(rtt.Milliseconds())
+		}
+	}(sess)
+
+	minAgeSec := 420 + vesus.RandInt(240)
+	ageSec := 1800 + vesus.RandInt(900)
+	limitMB := uint64(800 + vesus.RandInt(400))
+
+	mp := &managedSplitPair{
 		id:        slot,
-		upSC:      upSC,
-		downSC:    downSC,
+		upSC:      sc,
+		downSC:    nil,
 		sess:      sess,
+		cipher:    sc.CipherName(),
 		createdAt: time.Now(),
+		minAge:    time.Duration(minAgeSec) * time.Second,
 		maxAge:    time.Duration(ageSec) * time.Second,
 		maxBytes:  limitMB * 1024 * 1024,
-	}, nil
+	}
+	mp.lastPing.Store(time.Now().Unix())
+	return mp, nil
 }
 
-func (a *App) dialOneSplitPair(slot int, prof Profile, isInitial bool) (*managedSplitPair, string, string, error) {
+func selectSessionMirrors(all []string) []string {
+	if len(all) <= 2 {
+		return append([]string(nil), all...)
+	}
+	second := 1 + vesus.RandInt(len(all)-1)
+	return []string{all[0], all[second]}
+}
+
+func (a *App) dialOneMACCChannel(slot int, prof Profile, isInitial bool) (*managedSplitPair, string, string, error) {
 	if !isInitial {
 		if bErr := a.checkBackoff(); bErr != nil {
 			return nil, "", "", bErr
@@ -289,18 +319,54 @@ func (a *App) dialOneSplitPair(slot int, prof Profile, isInitial bool) (*managed
 	if len(endpoints) == 0 {
 		return nil, "", "", fmt.Errorf("%s", a.Tr("не указан адрес сервера", "server address is empty"))
 	}
-	mirrors := parseMirrors(prof.SNI)
+	allMirrors := parseMirrors(prof.SNI)
+	a.poolMu.Lock()
+	sessMirrors := append([]string(nil), a.sessionMirrors...)
+	a.poolMu.Unlock()
+	if len(sessMirrors) == 0 {
+		sessMirrors = selectSessionMirrors(allMirrors)
+		a.poolMu.Lock()
+		a.sessionMirrors = append([]string(nil), sessMirrors...)
+		a.poolMu.Unlock()
+	}
+
+	mirrors := make([]string, 0, len(allMirrors))
+	seenM := make(map[string]bool, len(allMirrors))
+	for _, m := range sessMirrors {
+		if !seenM[m] {
+			seenM[m] = true
+			mirrors = append(mirrors, m)
+		}
+	}
+	sessCount := len(mirrors)
+	for _, m := range allMirrors {
+		if !seenM[m] {
+			seenM[m] = true
+			mirrors = append(mirrors, m)
+		}
+	}
+
+	a.backoffMu.Lock()
+	inCooldown := a.failStreak >= 2
+	a.backoffMu.Unlock()
 
 	pIdx := int(a.activePortIdx.Load()) % len(endpoints)
 	if pIdx < 0 {
 		pIdx = 0
 	}
-	mIdx := int(a.activeMirrorIdx.Load()) % len(mirrors)
+	mirrorPoolLen := sessCount
+	if inCooldown && !isInitial {
+		mirrorPoolLen = len(mirrors)
+	}
+	mIdx := int(a.activeMirrorIdx.Load()) % mirrorPoolLen
 	if mIdx < 0 {
 		mIdx = 0
 	}
 
 	maxAttempts := 4
+	if inCooldown && !isInitial {
+		maxAttempts = 1
+	}
 	if total := len(endpoints) + len(mirrors); total < maxAttempts {
 		maxAttempts = total
 	}
@@ -318,17 +384,25 @@ func (a *App) dialOneSplitPair(slot int, prof Profile, isInitial bool) (*managed
 		endpoint := endpoints[pIdx]
 		mirror := mirrors[mIdx]
 
-		mp, err := a.dialOneSplitPairExact(slot, prof, endpoint, mirror)
+		mp, err := a.dialOneMACCChannelExact(slot, prof, endpoint, mirror, isInitial)
 		if err == nil {
 			a.recordDialOK()
 			a.activePortIdx.Store(int64(pIdx))
-			a.activeMirrorIdx.Store(int64(mIdx))
 			a.poolMu.Lock()
+			if len(a.sessionMirrors) > 0 && a.sessionMirrors[0] != mirror {
+				if len(a.sessionMirrors) >= 2 && a.sessionMirrors[1] == mirror {
+					a.sessionMirrors[0], a.sessionMirrors[1] = a.sessionMirrors[1], a.sessionMirrors[0]
+				} else {
+					a.sessionMirrors[0] = mirror
+				}
+			}
+			a.activeMirrorIdx.Store(0)
 			a.currentEndpoint = endpoint
 			a.currentMirror = mirror
+			a.currentCipher = mp.cipher
 			a.poolMu.Unlock()
 			if attempt > 0 {
-				a.addLog("MESS", fmt.Sprintf("Автопереключение -> %s (%s)", endpoint, mirror), "sys", false)
+				a.addLog("MESS2", fmt.Sprintf("Автопереключение -> %s (%s)", endpoint, mirror), "sys", false)
 			}
 			return mp, endpoint, mirror, nil
 		}
@@ -343,6 +417,9 @@ func (a *App) dialOneSplitPair(slot int, prof Profile, isInitial bool) (*managed
 				a.activePortIdx.Store(int64(pIdx))
 				continue
 			}
+			if len(endpoints) > 1 {
+				a.activePortIdx.Store(int64((pIdx + 1) % len(endpoints)))
+			}
 			wait := a.recordDialFail()
 			a.addLog("MASS", fmt.Sprintf("TCP до %s не отвечает -> пауза %.0f с", endpoint, wait.Seconds()), "err", false)
 			return nil, "", "", lastErr
@@ -354,16 +431,19 @@ func (a *App) dialOneSplitPair(slot int, prof Profile, isInitial bool) (*managed
 			if len(endpoints) > 1 && attempt%2 == 1 {
 				nextP = (pIdx + 1) % len(endpoints)
 			}
-			a.addLog("MESS", fmt.Sprintf("%s (%s) не ответило -> пробую %s (%s)", endpoint, mirror, endpoints[nextP], mirrors[nextM]), "err", false)
+			a.addLog("MESS2", fmt.Sprintf("%s (%s) не ответило -> пробую %s (%s)", endpoint, mirror, endpoints[nextP], mirrors[nextM]), "err", false)
 			mIdx = nextM
 			pIdx = nextP
-			a.activeMirrorIdx.Store(int64(mIdx))
 			a.activePortIdx.Store(int64(pIdx))
 		}
 	}
 
+	a.activeMirrorIdx.Store(int64((mIdx + 1) % len(mirrors)))
+	if len(endpoints) > 1 {
+		a.activePortIdx.Store(int64((pIdx + 1) % len(endpoints)))
+	}
 	wait := a.recordDialFail()
-	a.addLog("MASS", fmt.Sprintf("Не удалось поднять пару -> пауза %.0f с", wait.Seconds()), "err", false)
+	a.addLog("MASS", fmt.Sprintf("Не удалось поднять канал MASS 2.5 MACC -> пауза %.0f с", wait.Seconds()), "err", false)
 	return nil, "", "", lastErr
 }
 
@@ -394,6 +474,8 @@ func (a *App) connectMASS() error {
 	a.cfgMu.RLock()
 	mode := a.cfg.Mode
 	socks := a.cfg.SocksAddr
+	excludedApps := append([]string(nil), a.cfg.ExcludedApps...)
+	appSplitMode := a.cfg.AppSplitMode
 	a.cfgMu.RUnlock()
 	if a.plat.OS() == "android" {
 		mode = "tun"
@@ -419,7 +501,12 @@ func (a *App) connectMASS() error {
 		a.dnsRes.SetDirectUDPDialer(bud)
 	}
 
-	mp0, usedEndpoint, usedMirror, err := a.dialOneSplitPair(0, prof, true)
+	a.poolMu.Lock()
+	a.sessionMirrors = selectSessionMirrors(parseMirrors(prof.SNI))
+	a.poolMu.Unlock()
+	a.activeMirrorIdx.Store(0)
+
+	mp0, usedEndpoint, usedMirror, err := a.dialOneMACCChannel(0, prof, true)
 	if err != nil {
 		a.cleanupTun()
 		return err
@@ -461,6 +548,9 @@ func (a *App) connectMASS() error {
 				if isDirect || !a.vpnActive.Load() {
 					a.bypassedCount.Add(1)
 					c, err := a.getOutboundDialer(rawTarget).Dial("tcp4", rawTarget)
+					if err == nil {
+						a.router.MarkDirectOK()
+					}
 					return c, true, err
 				}
 				a.tunneledCount.Add(1)
@@ -493,6 +583,8 @@ func (a *App) connectMASS() error {
 			OnDNS: func(query []byte) []byte {
 				return a.dnsRes.HandleRawDNS(query)
 			},
+			ExcludedApps: excludedApps,
+			AppSplitMode: appSplitMode,
 		})
 		if err != nil {
 			mp0.closeAll()
@@ -517,11 +609,10 @@ func (a *App) connectMASS() error {
 
 	for i := 1; i < PoolSize; i++ {
 		go func(slot int) {
-			lazyDelay := time.Duration(30+vesus.RandInt(15)) * time.Second
+			lazyDelay := time.Duration(2+vesus.RandInt(2)) * time.Second
 			deadline := time.Now().Add(lazyDelay)
-			tick := time.NewTicker(2 * time.Second)
+			tick := time.NewTicker(1 * time.Second)
 			defer tick.Stop()
-			minWarmup := time.Now().Add(10 * time.Second)
 
 			for time.Now().Before(deadline) {
 				select {
@@ -530,14 +621,6 @@ func (a *App) connectMASS() error {
 				case <-tick.C:
 					if !a.vpnActive.Load() || a.sessionGen.Load() != myGen {
 						return
-					}
-					if time.Now().After(minWarmup) {
-						a.poolMu.Lock()
-						p0 := a.pool[0]
-						a.poolMu.Unlock()
-						if p0 != nil && p0.active.Load() >= 8 {
-							deadline = time.Now()
-						}
 					}
 				}
 			}
@@ -555,7 +638,7 @@ func (a *App) connectMASS() error {
 				return
 			}
 
-			mp, ep, mName, err := a.dialOneSplitPair(slot, prof, false)
+			mp, ep, mName, err := a.dialOneMACCChannel(slot, prof, false)
 			if err != nil {
 				return
 			}
@@ -565,7 +648,7 @@ func (a *App) connectMASS() error {
 					go retirePair(a.pool[slot], stopCh)
 				}
 				a.pool[slot] = mp
-				a.addLog("MASS", fmt.Sprintf("Split-пара #%d подключена: %s (%s)", slot+1, ep, mName), "sys", false)
+				a.addLog("MACC", fmt.Sprintf("Резервный канал #%d подключён: %s (%s · %s)", slot+1, ep, mName, mp.cipher), "sys", false)
 			} else {
 				mp.closeAll()
 			}
@@ -580,7 +663,11 @@ func (a *App) connectMASS() error {
 	}
 
 	a.setErr("")
-	a.addLog("MASS", fmt.Sprintf("v%s %s (%s) soft start 1x2 -> 2x2", ProtocolVersion, usedEndpoint, usedMirror), "sys", false)
+	maccTag := "TCP Active (UDP upgrading...)"
+	if mp0.sess.IsMACCActive() {
+		maccTag = "UDP+CK-FEC+TYAZH ACTIVE"
+	}
+	a.addLog("MACC", fmt.Sprintf("MASS %s Asymmetric %s [%s] (%s · %s · X25519 PFS)", ProtocolVersion, usedEndpoint, maccTag, usedMirror, mp0.cipher), "sys", false)
 	a.plat.OnVPNStateChanged(true)
 
 	a.cfgMu.RLock()
@@ -588,9 +675,9 @@ func (a *App) connectMASS() error {
 	a.cfgMu.RUnlock()
 	if notify && a.plat.AllowNotifications() {
 		if a.GetLang() == "ru" {
-			a.plat.ShowNotification("KEXE", fmt.Sprintf("Подключено: %s (%s)", prof.Name, usedEndpoint))
+			a.plat.ShowNotification("KEXE", fmt.Sprintf("Подключено: %s (%s · %s)", prof.Name, usedEndpoint, mp0.cipher))
 		} else {
-			a.plat.ShowNotification("KEXE", fmt.Sprintf("Connected: %s (%s)", prof.Name, usedEndpoint))
+			a.plat.ShowNotification("KEXE", fmt.Sprintf("Connected: %s (%s · %s)", prof.Name, usedEndpoint, mp0.cipher))
 		}
 	}
 	return nil
@@ -609,6 +696,13 @@ func (a *App) runSessionRotator(stopCh chan struct{}, myGen uint64) {
 				return
 			}
 
+			primaryAlive := false
+			a.poolMu.Lock()
+			if a.pool[0] != nil && a.pool[0].sess != nil && !a.pool[0].sess.IsClosed() {
+				primaryAlive = true
+			}
+			a.poolMu.Unlock()
+
 			for i := 0; i < PoolSize; i++ {
 				if !a.vpnActive.Load() || a.sessionGen.Load() != myGen {
 					return
@@ -619,13 +713,34 @@ func (a *App) runSessionRotator(stopCh chan struct{}, myGen uint64) {
 				if p == nil || p.sess == nil || p.sess.IsClosed() {
 					continue
 				}
-				if rtt, err := p.sess.Ping(3 * time.Second); err != nil {
-					a.addLog("MASS", fmt.Sprintf("Split-пара #%d не отвечает на PING -> перескок и сброс", i+1), "err", false)
-					a.activeMirrorIdx.Add(1)
+				pingEvery := int64(20)
+				if p.isIdle() {
+					pingEvery = 50
+				}
+				nowSec := time.Now().Unix()
+				if nowSec-p.lastPing.Load() < pingEvery {
+					continue
+				}
+				needUIUpdate := (i == 0 || !primaryAlive) && a.lastPingMs.Load() < 0
+				if time.Since(p.sess.LastRx()) < 15*time.Second && !needUIUpdate {
+					p.pingFails.Store(0)
+					p.lastPing.Store(nowSec)
+					continue
+				}
+				p.lastPing.Store(nowSec)
+				if rtt, err := p.sess.Ping(6 * time.Second); err != nil {
+					if p.pingFails.Add(1) < 2 {
+						p.lastPing.Store(0)
+						continue
+					}
+					a.addLog("MACC", fmt.Sprintf("Канал #%d не отвечает на PING -> перескок и сброс", i+1), "err", false)
 					a.activePortIdx.Add(1)
 					_ = p.sess.Close()
-				} else if i == 0 {
-					a.lastPingMs.Store(rtt.Milliseconds())
+				} else {
+					p.pingFails.Store(0)
+					if i == 0 || !primaryAlive {
+						a.lastPingMs.Store(rtt.Milliseconds())
+					}
 				}
 			}
 
@@ -646,7 +761,7 @@ func (a *App) runSessionRotator(stopCh chan struct{}, myGen uint64) {
 				p0 := a.pool[0]
 				a.poolMu.Unlock()
 
-				if i > 0 && old == nil && p0 != nil && time.Since(p0.createdAt) < 35*time.Second && p0.active.Load() < 8 {
+				if i > 0 && old == nil && p0 != nil && time.Since(p0.createdAt) < 5*time.Second {
 					continue
 				}
 				if old != nil && !old.shouldRotate() {
@@ -666,7 +781,7 @@ func (a *App) runSessionRotator(stopCh chan struct{}, myGen uint64) {
 					continue
 				}
 
-				fresh, usedEndpoint, usedMirror, err := a.dialOneSplitPair(i, prof, false)
+				fresh, usedEndpoint, usedMirror, err := a.dialOneMACCChannel(i, prof, false)
 				if err != nil {
 					a.slotMu[i].Unlock()
 					break
@@ -685,7 +800,7 @@ func (a *App) runSessionRotator(stopCh chan struct{}, myGen uint64) {
 
 				if prev != nil {
 					a.rotationsCnt.Add(1)
-					a.addLog("ROTATE", fmt.Sprintf("Split-пара #%d обновлена: %s (%s)", i+1, usedEndpoint, usedMirror), "sys", false)
+					a.addLog("ROTATE", fmt.Sprintf("MACC-канал #%d обновлён: %s (%s · %s)", i+1, usedEndpoint, usedMirror, fresh.cipher), "sys", false)
 					go retirePair(prev, stopCh)
 				}
 			}
@@ -694,13 +809,13 @@ func (a *App) runSessionRotator(stopCh chan struct{}, myGen uint64) {
 }
 
 func retirePair(mp *managedSplitPair, stopCh <-chan struct{}) {
-	timer := time.NewTimer(45 * time.Second)
+	timer := time.NewTimer(30 * time.Minute)
 	defer timer.Stop()
-	tick := time.NewTicker(500 * time.Millisecond)
+	tick := time.NewTicker(1 * time.Second)
 	defer tick.Stop()
 
 	for {
-		if mp.active.Load() <= 0 {
+		if mp.active.Load() <= 0 || (mp.sess != nil && mp.sess.IsClosed()) {
 			break
 		}
 		select {
@@ -744,6 +859,8 @@ func (a *App) disconnectMASS() {
 	a.poolMu.Lock()
 	a.currentMirror = ""
 	a.currentEndpoint = ""
+	a.currentCipher = ""
+	a.sessionMirrors = nil
 	if a.rotatorStop != nil {
 		close(a.rotatorStop)
 		a.rotatorStop = nil
@@ -770,6 +887,54 @@ func (a *App) disconnectMASS() {
 	}
 }
 
+func (a *App) OnNetworkChanged() {
+	if !a.vpnActive.Load() {
+		return
+	}
+	a.router.NotifyNetworkChange(8 * time.Second)
+	a.recordDialOK()
+
+	a.cfgMu.RLock()
+	mode := a.cfg.Mode
+	a.cfgMu.RUnlock()
+
+	if a.plat.OS() == "windows" && mode == "tun" {
+		a.addLog("NET", a.Tr("Смена сети Windows -> пересборка TUN и маршрута", "Windows network changed -> rebuilding TUN & route"), "sys", false)
+		go func() {
+			a.toggleMu.Lock()
+			defer a.toggleMu.Unlock()
+			if !a.vpnActive.Load() {
+				return
+			}
+			a.disconnectMASS()
+			a.vpnActive.Store(true)
+			if err := a.connectMASS(); err != nil {
+				a.vpnActive.Store(false)
+				a.setErr(err.Error())
+			}
+		}()
+		return
+	}
+
+	a.poolMu.Lock()
+	var toClose []*managedSplitPair
+	for i := 0; i < PoolSize; i++ {
+		if a.pool[i] != nil {
+			toClose = append(toClose, a.pool[i])
+			a.pool[i] = nil
+		}
+	}
+	a.poolMu.Unlock()
+
+	for _, mp := range toClose {
+		mp.closeAll()
+	}
+	a.addLog("NET", a.Tr("Смена сети -> мгновенный сброс пула", "Network changed -> instant pool reset"), "sys", false)
+	go func() {
+		_, _ = a.pickPair()
+	}()
+}
+
 func (a *App) pickPair() (*managedSplitPair, error) {
 	myGen := a.sessionGen.Load()
 	a.poolMu.Lock()
@@ -785,7 +950,27 @@ func (a *App) pickPair() (*managedSplitPair, error) {
 			}
 			continue
 		}
-		load := mp.active.Load()
+		now := time.Now()
+		if mp.upSC != nil {
+			curB := mp.upSC.BytesTransferred()
+			if mp.sampleAt.IsZero() {
+				mp.sampleAt = now
+				mp.sampleBytes = curB
+			} else if dt := now.Sub(mp.sampleAt); dt >= 150*time.Millisecond {
+				if curB >= mp.sampleBytes {
+					mp.txBytesPerSec = int64(float64(curB-mp.sampleBytes) / dt.Seconds())
+				} else {
+					mp.txBytesPerSec = 0
+				}
+				mp.sampleAt = now
+				mp.sampleBytes = curB
+			}
+		}
+		// Prefer active MACC UDP channels with idle TCP uplink (eliminates Upload latency spikes).
+		load := mp.active.Load() + (mp.txBytesPerSec / 65536)
+		if !mp.sess.IsMACCActive() {
+			load += 100000
+		}
 		if load < bestLoad {
 			bestLoad = load
 			best = mp
@@ -824,7 +1009,7 @@ func (a *App) pickPair() (*managedSplitPair, error) {
 	if !ok {
 		return nil, io.ErrClosedPipe
 	}
-	fresh, _, _, err := a.dialOneSplitPair(emptySlot, prof, false)
+	fresh, _, _, err := a.dialOneMACCChannel(emptySlot, prof, false)
 	if err != nil {
 		return nil, err
 	}

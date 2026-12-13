@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"strconv"
+	"sync"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
@@ -29,6 +31,19 @@ const (
 	TunMask     = "255.255.255.0"
 )
 
+var gvisorCopyPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
+func copyPooled(dst io.Writer, src io.Reader) {
+	bp := gvisorCopyPool.Get().(*[]byte)
+	defer gvisorCopyPool.Put(bp)
+	_, _ = io.CopyBuffer(dst, src, *bp)
+}
+
 type gvisorCore struct {
 	ipStack *stack.Stack
 	linkEP  *channel.Endpoint
@@ -47,7 +62,15 @@ func (g *gvisorCore) init(mtu uint32) error {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 
-	ep := channel.New(1024, mtu, "")
+	chanSize := 4096
+	defBuf := 2 * 1024 * 1024
+	maxBuf := 8 * 1024 * 1024
+	if runtime.GOOS == "android" {
+		chanSize = 1024
+		defBuf = 512 * 1024
+		maxBuf = 2 * 1024 * 1024
+	}
+	ep := channel.New(chanSize, mtu, "")
 	const nicID = tcpip.NICID(1)
 	if tcpErr := s.CreateNIC(nicID, ep); tcpErr != nil {
 		return fmt.Errorf("gvisor CreateNIC: %v", tcpErr)
@@ -57,6 +80,17 @@ func (g *gvisorCore) init(mtu uint32) error {
 	s.SetRouteTable([]tcpip.Route{
 		{Destination: header.IPv4EmptySubnet, NIC: nicID},
 	})
+
+	cc := tcpip.CongestionControlOption("cubic")
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &cc)
+	sack := tcpip.TCPSACKEnabled(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	modBuf := tcpip.TCPModerateReceiveBufferOption(true)
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &modBuf)
+	rcvBuf := tcpip.TCPReceiveBufferSizeRangeOption{Min: 4096, Default: defBuf, Max: maxBuf}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvBuf)
+	sndBuf := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: defBuf, Max: maxBuf}
+	_ = s.SetTransportProtocolOption(tcp.ProtocolNumber, &sndBuf)
 
 	tcpFwd := tcp.NewForwarder(s, 0, 2048, func(r *tcp.ForwarderRequest) {
 		id := r.ID()
@@ -69,6 +103,7 @@ func (g *gvisorCore) init(mtu uint32) error {
 			r.Complete(true)
 			return
 		}
+		ep.SocketOptions().SetDelayOption(false)
 		r.Complete(false)
 
 		clientConn := gonet.NewTCPConn(&wq, ep)
@@ -102,9 +137,9 @@ func (g *gvisorCore) injectIPv4(pkt []byte) {
 	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
 		return
 	}
-	cp := append([]byte(nil), pkt...)
+	// buffer.MakeWithData copies pkt internally; no redundant pre-copy needed.
 	pb := stack.NewPacketBuffer(stack.PacketBufferOptions{
-		Payload: buffer.MakeWithData(cp),
+		Payload: buffer.MakeWithData(pkt),
 	})
 	g.linkEP.InjectInbound(ipv4.ProtocolNumber, pb)
 	pb.DecRef()
@@ -181,35 +216,35 @@ func (g *gvisorCore) handleTCPFlow(client net.Conn, dstIP string, dstPort uint16
 
 	done := make(chan struct{}, 1)
 	go func() {
-		_, _ = io.Copy(remote, client)
+		copyPooled(remote, client)
 		_ = remote.Close()
 		done <- struct{}{}
 	}()
-	_, _ = io.Copy(client, remote)
+	copyPooled(client, remote)
 	_ = client.Close()
 	<-done
 }
 
 func (g *gvisorCore) handleUDPFlow(uConn *gonet.UDPConn, dstIP string, dstPort uint16) {
 	defer uConn.Close()
-	buf := make([]byte, 4096)
+	buf := make([]byte, 2+4096)
 	_ = uConn.SetReadDeadline(time.Now().Add(15 * time.Second))
-	n, err := uConn.Read(buf)
+	n, err := uConn.Read(buf[2:])
 	if err != nil || n == 0 {
 		return
 	}
 
 	if dstPort == 53 && g.OnDNS != nil {
-		if reply := g.OnDNS(buf[:n]); len(reply) > 0 {
+		if reply := g.OnDNS(buf[2 : 2+n]); len(reply) > 0 {
 			_, _ = uConn.Write(reply)
 		}
 		for {
 			_ = uConn.SetReadDeadline(time.Now().Add(2 * time.Second))
-			qn, qerr := uConn.Read(buf)
+			qn, qerr := uConn.Read(buf[2:])
 			if qerr != nil || qn == 0 {
 				return
 			}
-			if reply := g.OnDNS(buf[:qn]); len(reply) > 0 {
+			if reply := g.OnDNS(buf[2 : 2+qn]); len(reply) > 0 {
 				_, _ = uConn.Write(reply)
 			}
 		}
@@ -229,19 +264,17 @@ func (g *gvisorCore) handleUDPFlow(uConn *gonet.UDPConn, dstIP string, dstPort u
 	}
 	defer remote.Close()
 
-	writeUDP := func(payload []byte) error {
+	writeUDP := func(plen int) error {
 		if isDirect {
-			_, err := remote.Write(payload)
+			_, err := remote.Write(buf[2 : 2+plen])
 			return err
 		}
-		pkt := make([]byte, 2+len(payload))
-		binary.BigEndian.PutUint16(pkt[:2], uint16(len(payload)))
-		copy(pkt[2:], payload)
-		_, err := remote.Write(pkt)
+		binary.BigEndian.PutUint16(buf[:2], uint16(plen))
+		_, err := remote.Write(buf[:2+plen])
 		return err
 	}
 
-	if err := writeUDP(buf[:n]); err != nil {
+	if err := writeUDP(n); err != nil {
 		return
 	}
 
@@ -278,11 +311,11 @@ func (g *gvisorCore) handleUDPFlow(uConn *gonet.UDPConn, dstIP string, dstPort u
 
 	for {
 		_ = uConn.SetReadDeadline(time.Now().Add(25 * time.Second))
-		cn, cerr := uConn.Read(buf)
+		cn, cerr := uConn.Read(buf[2:])
 		if cerr != nil {
 			return
 		}
-		if err := writeUDP(buf[:cn]); err != nil {
+		if err := writeUDP(cn); err != nil {
 			return
 		}
 	}

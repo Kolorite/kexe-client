@@ -1,7 +1,6 @@
 package kexecore
 
 import (
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -64,6 +63,8 @@ type App struct {
 	activePortIdx   atomic.Int64
 	currentMirror   string
 	currentEndpoint string
+	currentCipher   string
+	sessionMirrors  []string
 	rotatorStop     chan struct{}
 
 	tunEng          TunHandle
@@ -90,7 +91,7 @@ func New(plat Platform) *App {
 	a.router = polnug.NewRouter(a.dnsRes, a.cfg.ForceDirect, a.cfg.ForceVPN, a.cfg.LvesPlus)
 	a.dnsRes.SetSplitHooks(a.router.IsForceDirect, func(target string) (net.Conn, error) {
 		if !a.vpnActive.Load() {
-			return nil, fmt.Errorf("vpn inactive")
+			return nil, lves.ErrVPNInactive
 		}
 		return a.getStream(target)
 	})

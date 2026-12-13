@@ -5,6 +5,8 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"sync"
 	"syscall"
 	"unsafe"
 
@@ -15,6 +17,7 @@ import (
 const (
 	runRegPath   = `Software\Microsoft\Windows\CurrentVersion\Run`
 	runValueName = "KEXE"
+	schedTask    = "KEXE_AutoStart"
 
 	mbOKCancel    = 0x00000001
 	mbIconWarning = 0x00000030
@@ -24,6 +27,10 @@ const (
 var (
 	procGetUserDefaultUILang = modKernel32.NewProc("GetUserDefaultUILanguage")
 	procMessageBoxW          = modUser32.NewProc("MessageBoxW")
+
+	autoStartMu     sync.Mutex
+	autoStartInited bool
+	autoStartCached bool
 )
 
 func detectSystemLang() string {
@@ -35,7 +42,13 @@ func detectSystemLang() string {
 	return "en"
 }
 
-func isAutoStartEnabled() bool {
+func runSchtasks(args ...string) error {
+	cmd := exec.Command("schtasks", args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	return cmd.Run()
+}
+
+func hasRegistryAutoStart() bool {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.QUERY_VALUE)
 	if err != nil {
 		return false
@@ -45,18 +58,42 @@ func isAutoStartEnabled() bool {
 	return err == nil && val != ""
 }
 
-func setAutoStart(enable bool) error {
+func hasTaskAutoStart() bool {
+	return runSchtasks("/Query", "/TN", schedTask) == nil
+}
+
+func isAutoStartEnabled() bool {
+	autoStartMu.Lock()
+	defer autoStartMu.Unlock()
+	if !autoStartInited {
+		autoStartCached = hasTaskAutoStart() || hasRegistryAutoStart()
+		autoStartInited = true
+	}
+	return autoStartCached
+}
+
+func deleteRegistryAutoStart() error {
 	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
 	defer k.Close()
+	err = k.DeleteValue(runValueName)
+	if err == registry.ErrNotExist {
+		return nil
+	}
+	return err
+}
+
+func setAutoStart(enable bool) error {
+	autoStartMu.Lock()
+	defer autoStartMu.Unlock()
 
 	if !enable {
-		err := k.DeleteValue(runValueName)
-		if err == registry.ErrNotExist {
-			return nil
-		}
+		_ = runSchtasks("/Delete", "/TN", schedTask, "/F")
+		err := deleteRegistryAutoStart()
+		autoStartCached = false
+		autoStartInited = true
 		return err
 	}
 
@@ -64,8 +101,30 @@ func setAutoStart(enable bool) error {
 	if err != nil {
 		return err
 	}
-	cmd := fmt.Sprintf(`"%s" --minimized`, exe)
-	return k.SetStringValue(runValueName, cmd)
+	cmdLine := fmt.Sprintf(`"%s" --minimized`, exe)
+
+	// Prefer elevated Task Scheduler entry when running as Admin so TUN launches without UAC on logon.
+	if isRunningAsAdmin() {
+		if terr := runSchtasks("/Create", "/F", "/SC", "ONLOGON", "/RL", "HIGHEST", "/TN", schedTask, "/TR", cmdLine); terr == nil {
+			_ = deleteRegistryAutoStart()
+			autoStartCached = true
+			autoStartInited = true
+			return nil
+		}
+	}
+
+	// Fallback to HKCU Run key for non-admin sessions.
+	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer k.Close()
+	if err := k.SetStringValue(runValueName, cmdLine); err != nil {
+		return err
+	}
+	autoStartCached = true
+	autoStartInited = true
+	return nil
 }
 
 func hasWebView2Runtime() bool {

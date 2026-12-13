@@ -55,7 +55,7 @@ func TestExtractServerRandom(t *testing.T) {
 	}
 }
 
-func TestMESSHandshakeRoundTrip(t *testing.T) {
+func TestMESSHandshakeRoundTripV1Compat(t *testing.T) {
 	const secret = "unit-test-secret-key"
 	var wantRandom [32]byte
 	_, _ = rand.Read(wantRandom[:])
@@ -78,16 +78,11 @@ func TestMESSHandshakeRoundTrip(t *testing.T) {
 		}
 	}()
 
-	type srvRes struct {
-		seed []byte
-		ok   bool
-	}
-	resCh := make(chan srvRes, 1)
+	resCh := make(chan ServerHandshakeResult, 1)
 	go func() {
-		seed, _, ok := MESSServerHandshake(serverConn, secret, "example.com:443", nil, func(string) (net.Conn, error) {
+		resCh <- MESSServerHandshakeV2(serverConn, secret, "example.com:443", nil, func(string) (net.Conn, error) {
 			return decoyClient, nil
-		})
-		resCh <- srvRes{seed: seed, ok: ok}
+		}, true)
 	}()
 
 	clientHello := makeFakeTLSRecord(0x16, make([]byte, 48))
@@ -106,14 +101,87 @@ func TestMESSHandshakeRoundTrip(t *testing.T) {
 
 	cliSeed, err := SendMESSAuthAndWaitACK(clientConn, secret, sr)
 	if err != nil {
-		t.Fatalf("client MESS auth failed: %v", err)
+		t.Fatalf("client MESS v1 auth failed: %v", err)
 	}
 
 	srv := <-resCh
-	if !srv.ok {
-		t.Fatal("server rejected valid MESS auth")
+	if !srv.OK || srv.ProtoVer != ProtoV1 || srv.Cipher != CipherChaCha20Poly1305 {
+		t.Fatalf("unexpected v1 server result: %+v", srv)
 	}
-	if !bytes.Equal(cliSeed, srv.seed) {
-		t.Fatal("derived session seeds do not match")
+	if !bytes.Equal(cliSeed, srv.SessionSeed) {
+		t.Fatal("derived v1 session seeds do not match")
+	}
+}
+
+func TestMESS2HandshakePFSAndCipherNegotiation(t *testing.T) {
+	cases := []struct {
+		name     string
+		cliCaps  byte
+		srvAES   bool
+		wantCiph byte
+	}{
+		{"both-aes", CapAESGCM | CapDuplex, true, CipherAES128GCM},
+		{"client-arm32-no-aes", CapDuplex, true, CipherChaCha20Poly1305},
+		{"server-no-aes", CapAESGCM | CapDuplex, false, CipherChaCha20Poly1305},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const secret = "mass2-pfs-secret"
+			var wantRandom [32]byte
+			_, _ = rand.Read(wantRandom[:])
+
+			clientConn, serverConn := net.Pipe()
+			defer clientConn.Close()
+			defer serverConn.Close()
+
+			decoyClient, decoyServer := net.Pipe()
+			defer decoyServer.Close()
+
+			go func() {
+				_, _, _, _, _ = ReadTLSRecord(decoyServer)
+				_, _ = decoyServer.Write(makeFakeServerHello(wantRandom[:]))
+				buf := make([]byte, 256)
+				for {
+					if _, err := decoyServer.Read(buf); err != nil {
+						return
+					}
+				}
+			}()
+
+			resCh := make(chan ServerHandshakeResult, 1)
+			go func() {
+				resCh <- MESSServerHandshakeV2(serverConn, secret, "example.com:443", nil, func(string) (net.Conn, error) {
+					return decoyClient, nil
+				}, tc.srvAES)
+			}()
+
+			if _, err := clientConn.Write(makeFakeTLSRecord(0x16, make([]byte, 48))); err != nil {
+				t.Fatalf("write client hello: %v", err)
+			}
+			recType, payload, _, isTLS, err := ReadTLSRecord(clientConn)
+			if err != nil || !isTLS {
+				t.Fatalf("read server hello: %v", err)
+			}
+			sr, ok := ExtractServerRandom(recType, payload)
+			if !ok {
+				t.Fatal("missing ServerRandom")
+			}
+
+			cliRes, err := SendMESS2AuthAndWaitACK(clientConn, secret, sr, tc.cliCaps)
+			if err != nil {
+				t.Fatalf("MESS2 client auth failed: %v", err)
+			}
+			srvRes := <-resCh
+			if !srvRes.OK || srvRes.ProtoVer != ProtoV2 {
+				t.Fatalf("server rejected valid MESS2 auth: %+v", srvRes)
+			}
+			if cliRes.Cipher != tc.wantCiph || srvRes.Cipher != tc.wantCiph {
+				t.Fatalf("cipher mismatch: cli=%d srv=%d want=%d", cliRes.Cipher, srvRes.Cipher, tc.wantCiph)
+			}
+			if !bytes.Equal(cliRes.SessionSeed, srvRes.SessionSeed) {
+				t.Fatal("X25519 PFS session seeds do not match")
+			}
+		})
 	}
 }

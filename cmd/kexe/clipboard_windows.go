@@ -22,6 +22,7 @@ var (
 	procGlobalFree       = clipKernel32.NewProc("GlobalFree")
 	procGlobalLock       = clipKernel32.NewProc("GlobalLock")
 	procGlobalUnlock     = clipKernel32.NewProc("GlobalUnlock")
+	procRtlMoveMemory    = clipKernel32.NewProc("RtlMoveMemory")
 )
 
 func copyToClipboard(text string) error {
@@ -58,8 +59,7 @@ func copyToClipboard(text string) error {
 		procGlobalFree.Call(hMem)
 		return errors.New("GlobalLock failed")
 	}
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(ptr)), len(utf16))
-	copy(dst, utf16)
+	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&utf16[0])), size)
 	procGlobalUnlock.Call(hMem)
 
 	// CF_UNICODETEXT = 13

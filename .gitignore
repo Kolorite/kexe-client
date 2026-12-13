@@ -1,0 +1,39 @@
+# Build & release artifacts
+dist/
+_github_source/
+_backup/
+K.exe
+mass-server.exe
+mass-server-linux
+wintun.dll
+rsrc_*.syso
+*.apk
+*.aar
+*.jar
+*.zip
+
+# Local config & temp files
+config.json
+portable
+*.log
+*.tmp
+*.bak
+_*.ps1
+kexe_dump.txt
+kexe_meta.txt
+Thumbs.db
+.DS_Store
+
+# Android build & signing secrets
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.jks
+*.keystore
+
+*.exe
+_dumps/
+_*.txt
+_apply*.ps1
+_cleanup.ps1

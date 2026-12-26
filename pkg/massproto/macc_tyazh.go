@@ -11,15 +11,16 @@ import (
 )
 
 const (
-	tyazhRingSize = 16384
-	tyazhRingMask = tyazhRingSize - 1
-	tyazhInitRate = 16.0 * 1024 * 1024 // 128 Mbps initial pacing rate
-	tyazhMinRate  = 512.0 * 1024       // 4 Mbps floor
-	tyazhMaxRate  = 75.0 * 1024 * 1024 // 600 Mbps cap per session
-	tyazhMinBurst = 64.0 * 1024        // 64 KB min smooth burst (eliminates 1ms timer ceiling)
-	tyazhMaxBurst = 192.0 * 1024       // 192 KB max burst cap
-	tyazhMinInfl  = 512 * 1024         // 512 KB min inflight
-	tyazhMaxInfl  = 4 * 1024 * 1024    // 4 MB max inflight (OOM safe)
+	tyazhRingSize       = 16384
+	tyazhRingMask       = tyazhRingSize - 1
+	tyazhInitRate       = 32.0 * 1024 * 1024
+	tyazhMinRate        = 1.0 * 1024 * 1024
+	tyazhMaxRate        = 100.0 * 1024 * 1024
+	tyazhMinBurst       = 64.0 * 1024
+	tyazhMaxBurst       = 256.0 * 1024
+	tyazhMinInfl        = 1024 * 1024
+	tyazhMaxInfl        = 8 * 1024 * 1024
+	maxFallbackQueueMem = 12 * 1024 * 1024
 )
 
 var maccBufPool = sync.Pool{
@@ -80,16 +81,16 @@ func (h *MACCHub) Close() {
 	}
 }
 
-func (h *MACCHub) register(connID [8]byte, s *maccServerSession) {
+func (h *MACCHub) registerToken(tok [8]byte, s *maccServerSession) {
 	h.mu.Lock()
-	h.sessions[connID] = s
+	h.sessions[tok] = s
 	h.mu.Unlock()
 }
 
-func (h *MACCHub) unregister(connID [8]byte, s *maccServerSession) {
+func (h *MACCHub) unregisterToken(tok [8]byte, s *maccServerSession) {
 	h.mu.Lock()
-	if cur, ok := h.sessions[connID]; ok && cur == s {
-		delete(h.sessions, connID)
+	if cur, ok := h.sessions[tok]; ok && cur == s {
+		delete(h.sessions, tok)
 	}
 	h.mu.Unlock()
 }
@@ -104,16 +105,16 @@ func (h *MACCHub) readLoop(conn *net.UDPConn) {
 			}
 			continue
 		}
-		if n < maccOuterHdrLen+8+16 || (buf[0]&0xC0) != 0x40 {
+		if n < maccC2SOuterHdrLen+3+16 {
 			continue
 		}
-		var connID [8]byte
-		copy(connID[:], buf[1:9])
+		var tok [8]byte
+		copy(tok[:], buf[0:8])
 		h.mu.RLock()
-		sess := h.sessions[connID]
+		sess := h.sessions[tok]
 		h.mu.RUnlock()
 		if sess != nil {
-			sess.onClientBeacon(conn, remoteAddr, buf[:n])
+			sess.onClientPacket(conn, remoteAddr, buf[:n])
 		}
 	}
 }
@@ -158,41 +159,74 @@ type maccServerSession struct {
 	peerMu           sync.RWMutex
 	udpConn          *net.UDPConn
 	peerAddr         *net.UDPAddr
-	lastBeaconSeq    uint32
+	lastPeerSeq      uint32
+	c2sReplay        ckReplayWindow
+	tokMu            sync.Mutex
+	regTokens        map[uint32][8]byte
+	highestTokEpoch  uint32
 	udpActive        atomic.Bool
 	readySent        atomic.Bool
 	lastBeatNs       atomic.Int64
 	lastFbNs         atomic.Int64
 	udpDisabledUntil atomic.Int64
 	blackholeCount   atomic.Int32
+	udpFbRx          atomic.Uint64
 
-	expressCh     chan maccTxItem
-	bulkCh        chan maccTxItem
-	fbCh          chan maccFeedback
-	tcpFallbackCh chan maccFallbackItem
-	closeOnce     sync.Once
+	expressCh    chan maccTxItem
+	bulkCh       chan maccTxItem
+	fbCh         chan maccFeedback
+	fbQueueMu    sync.Mutex
+	fbQueue      []maccFallbackItem
+	fbQueueBytes int64
+	fbWakeCh     chan struct{}
+	closeOnce    sync.Once
 }
 
 func newMACCServerSession(sess *SplitSession, hub *MACCHub, connID [8]byte, keys *vesus.MACCKeys) *maccServerSession {
 	ms := &maccServerSession{
-		sess:          sess,
-		hub:           hub,
-		connID:        connID,
-		keys:          keys,
-		expressCh:     make(chan maccTxItem, 512),
-		bulkCh:        make(chan maccTxItem, 1024),
-		fbCh:          make(chan maccFeedback, 64),
-		tcpFallbackCh: make(chan maccFallbackItem, 4096),
+		sess:      sess,
+		hub:       hub,
+		connID:    connID,
+		keys:      keys,
+		regTokens: make(map[uint32][8]byte, 8),
+		expressCh: make(chan maccTxItem, 512),
+		bulkCh:    make(chan maccTxItem, 1024),
+		fbCh:      make(chan maccFeedback, 64),
+		fbWakeCh:  make(chan struct{}, 1),
 	}
 	now := time.Now().UnixNano()
 	ms.lastBeatNs.Store(now)
 	ms.lastFbNs.Store(now)
-	if hub != nil {
-		hub.register(connID, ms)
+	if hub != nil && keys != nil {
+		ms.advanceTokens(0)
 	}
 	go ms.tcpFallbackLoop()
 	go ms.sendLoop()
 	return ms
+}
+
+func (m *maccServerSession) advanceTokens(epoch uint32) {
+	if m.hub == nil || m.keys == nil {
+		return
+	}
+	m.tokMu.Lock()
+	defer m.tokMu.Unlock()
+	if epoch > m.highestTokEpoch {
+		m.highestTokEpoch = epoch
+	}
+	for e := m.highestTokEpoch; e <= m.highestTokEpoch+3; e++ {
+		if _, exists := m.regTokens[e]; !exists {
+			tok := vesus.DeriveMACCToken(m.keys.TokenKey, e)
+			m.regTokens[e] = tok
+			m.hub.registerToken(tok, m)
+		}
+	}
+	for e, tok := range m.regTokens {
+		if m.highestTokEpoch >= 2 && e < m.highestTokEpoch-1 {
+			m.hub.unregisterToken(tok, m)
+			delete(m.regTokens, e)
+		}
+	}
 }
 
 func (m *maccServerSession) IsUDPActive() bool {
@@ -203,64 +237,131 @@ func (m *maccServerSession) Close() {
 	m.closeOnce.Do(func() {
 		m.udpActive.Store(false)
 		if m.hub != nil {
-			m.hub.unregister(m.connID, m)
+			m.tokMu.Lock()
+			for e, tok := range m.regTokens {
+				m.hub.unregisterToken(tok, m)
+				delete(m.regTokens, e)
+			}
+			m.tokMu.Unlock()
 		}
 	})
 }
 
+func (m *maccServerSession) drainFallbackBuffers() {
+	m.fbQueueMu.Lock()
+	rem := m.fbQueue
+	m.fbQueue = nil
+	m.fbQueueBytes = 0
+	m.fbQueueMu.Unlock()
+	for _, it := range rem {
+		putMACCBuf(it.bufPtr)
+	}
+}
+
 func (m *maccServerSession) tcpFallbackLoop() {
+	defer m.drainFallbackBuffers()
 	for {
+		for {
+			m.fbQueueMu.Lock()
+			if len(m.fbQueue) == 0 {
+				m.fbQueueMu.Unlock()
+				break
+			}
+			item := m.fbQueue[0]
+			m.fbQueue[0] = maccFallbackItem{}
+			m.fbQueue = m.fbQueue[1:]
+			if len(m.fbQueue) == 0 {
+				m.fbQueue = m.fbQueue[:0]
+			}
+			m.fbQueueBytes -= int64(len(item.data))
+			if m.fbQueueBytes < 0 {
+				m.fbQueueBytes = 0
+			}
+			m.fbQueueMu.Unlock()
+
+			if m.sess.IsClosed() {
+				putMACCBuf(item.bufPtr)
+				return
+			}
+			_ = m.sess.writeDataOff(item.sid, item.relSeq, item.streamOff, item.data)
+			putMACCBuf(item.bufPtr)
+		}
 		select {
 		case <-m.sess.doneCh:
 			return
-		case item := <-m.tcpFallbackCh:
-			_ = m.sess.writeDataOff(item.sid, item.relSeq, item.streamOff, item.data)
-			putMACCBuf(item.bufPtr)
+		case <-m.fbWakeCh:
 		}
 	}
 }
 
 func (m *maccServerSession) enqueueFallback(sid, relSeq uint32, off uint64, data []byte, bp *[]byte) {
-	if len(data) == 0 {
+	if len(data) == 0 || m.sess.IsClosed() {
 		putMACCBuf(bp)
 		return
 	}
-	select {
-	case m.tcpFallbackCh <- maccFallbackItem{
+	m.fbQueueMu.Lock()
+	if m.fbQueueBytes+int64(len(data)) > maxFallbackQueueMem {
+		m.fbQueueMu.Unlock()
+		putMACCBuf(bp)
+		go m.sess.Close()
+		return
+	}
+	m.fbQueue = append(m.fbQueue, maccFallbackItem{
 		sid:       sid,
 		relSeq:    relSeq,
 		streamOff: off,
 		data:      data,
 		bufPtr:    bp,
-	}:
-	case <-m.sess.doneCh:
-		putMACCBuf(bp)
+	})
+	m.fbQueueBytes += int64(len(data))
+	m.fbQueueMu.Unlock()
+
+	select {
+	case m.fbWakeCh <- struct{}{}:
+	default:
 	}
 }
 
-func (m *maccServerSession) onClientBeacon(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
-	var scratch [96]byte
-	seq, ok := cmOpenBeacon(scratch[:0], m.keys, pkt)
+func (m *maccServerSession) onClientPacket(conn *net.UDPConn, addr *net.UDPAddr, pkt []byte) {
+	var scratch [512]byte
+	seq, c2sType, payload, ok := cmOpenC2S(scratch[:0], m.keys, pkt)
 	if !ok || seq == 0 {
 		return
 	}
 	m.peerMu.Lock()
-	if seq <= m.lastBeaconSeq {
+	if !m.c2sReplay.CheckAndMark(seq) {
 		m.peerMu.Unlock()
 		return
 	}
-	m.lastBeaconSeq = seq
-	m.udpConn = conn
-	m.peerAddr = addr
+	if seq > m.lastPeerSeq {
+		m.lastPeerSeq = seq
+		m.udpConn = conn
+		m.peerAddr = addr
+	}
 	m.peerMu.Unlock()
+
+	epoch := seq / maccTokenStep
+	if epoch > 0 {
+		m.advanceTokens(epoch)
+	}
 
 	now := time.Now().UnixNano()
 	m.lastBeatNs.Store(now)
-	if now < m.udpDisabledUntil.Load() {
+
+	if c2sType == maccC2SFeedback {
+		m.udpFbRx.Add(1)
+		if fb, fok := decodeFeedback(payload); fok {
+			m.OnFeedback(fb)
+		}
+	}
+
+	if m.blackholeCount.Load() >= 3 || now < m.udpDisabledUntil.Load() {
 		return
 	}
-	m.lastFbNs.Store(now)
-	m.udpActive.Store(true)
+	if c2sType == maccC2SBeacon || !m.udpActive.Load() {
+		m.lastFbNs.Store(now)
+		m.udpActive.Store(true)
+	}
 
 	if !m.readySent.Swap(true) {
 		go func() {
@@ -334,7 +435,8 @@ func (m *maccServerSession) sendLoop() {
 		pacingRate  = tyazhInitRate
 		maxBw       = tyazhInitRate
 		bwWin       = make([]bwSample, 0, 64)
-		minRTT      = 90 * time.Millisecond
+		minRTT      = 60 * time.Millisecond
+		rttInited   = false
 		tokens      = tyazhMinBurst
 		lastTokenAt = time.Now()
 		lastProbeAt = time.Now()
@@ -422,7 +524,14 @@ func (m *maccServerSession) sendLoop() {
 		if e == nil || e.relSeq != rseq {
 			return
 		}
-		if e.retries >= 2 || now.Sub(e.firstSentAt) >= 420*time.Millisecond || !m.udpActive.Load() {
+		fbAge := minRTT * 4
+		if fbAge < 450*time.Millisecond {
+			fbAge = 450 * time.Millisecond
+		}
+		if fbAge > 900*time.Millisecond {
+			fbAge = 900 * time.Millisecond
+		}
+		if e.retries >= 2 || now.Sub(e.firstSentAt) >= fbAge || !m.udpActive.Load() {
 			takeForFallback(rseq)
 			return
 		}
@@ -444,18 +553,24 @@ func (m *maccServerSession) sendLoop() {
 	}
 
 	applyFeedback := func(fb maccFeedback, now time.Time) {
+		preAckInflight := inflightBytes
+		appLimited := preAckInflight < 192*1024 && len(m.bulkCh) == 0 && len(m.expressCh) == 0
+
 		rttInflated := false
 		if fb.HighestSeq > 0 {
 			if e := sentRing[fb.HighestSeq&tyazhRingMask]; e != nil && e.relSeq == fb.HighestSeq && e.retries == 0 {
 				rtt := now.Sub(e.firstSentAt)
-				if rtt >= 4*time.Millisecond && rtt <= 500*time.Millisecond {
-					if rtt < minRTT {
+				if rtt >= 4*time.Millisecond && rtt <= 800*time.Millisecond {
+					if !rttInited {
+						minRTT = rtt
+						rttInited = true
+					} else if rtt < minRTT {
 						minRTT = rtt
 					} else {
-						if rtt > minRTT+45*time.Millisecond && rtt > (minRTT*13)/10 {
+						if rtt > minRTT+60*time.Millisecond && rtt > (minRTT*15)/10 {
 							rttInflated = true
 						}
-						minRTT = time.Duration(float64(minRTT)*0.995 + float64(rtt)*0.005)
+						minRTT = time.Duration(float64(minRTT)*0.99 + float64(rtt)*0.01)
 					}
 				}
 			}
@@ -474,8 +589,11 @@ func (m *maccServerSession) sendLoop() {
 
 		if fb.DeliveredBytes >= 8192 && fb.IntervalUs >= 4000 {
 			sample := float64(fb.DeliveredBytes) / (float64(fb.IntervalUs) / 1e6)
-			bwWin = append(bwWin, bwSample{at: now, rate: sample})
-			cutoff := now.Add(-2500 * time.Millisecond)
+
+			if !appLimited || sample > maxBw {
+				bwWin = append(bwWin, bwSample{at: now, rate: sample})
+			}
+			cutoff := now.Add(-4000 * time.Millisecond)
 			keep := 0
 			best := 0.0
 			for _, s := range bwWin {
@@ -488,7 +606,9 @@ func (m *maccServerSession) sendLoop() {
 				}
 			}
 			bwWin = bwWin[:keep]
-			if best > tyazhMinRate {
+			if !appLimited && best > tyazhMinRate {
+				maxBw = best
+			} else if best > maxBw {
 				maxBw = best
 			}
 
@@ -503,19 +623,19 @@ func (m *maccServerSession) sendLoop() {
 
 			switch {
 			case fb.LossPermille >= 25:
-				pacingRate = maxBw * 0.82
-			case fb.LossPermille >= 10 || rttInflated:
-				pacingRate = maxBw * 0.92
-			case now.Sub(lastProbeAt) >= 250*time.Millisecond:
+				pacingRate = maxBw * 0.85
+			case !appLimited && (fb.LossPermille >= 10 || rttInflated):
+				pacingRate = maxBw * 0.94
+			case !appLimited && now.Sub(lastProbeAt) >= 180*time.Millisecond:
 				lastProbeAt = now
-				target := maxBw * 1.15
-				if target < pacingRate*1.08 {
-					target = pacingRate * 1.08
+				target := maxBw * 1.25
+				if target < pacingRate*1.15 {
+					target = pacingRate * 1.15
 				}
 				pacingRate = target
 			default:
-				if maxBw*1.08 > pacingRate {
-					pacingRate = maxBw * 1.08
+				if maxBw*1.12 > pacingRate {
+					pacingRate = maxBw * 1.12
 				}
 			}
 			if pacingRate < tyazhMinRate {
@@ -561,7 +681,7 @@ func (m *maccServerSession) sendLoop() {
 		if maxBw > rate {
 			rate = maxBw
 		}
-		bdp := int64(rate * minRTT.Seconds() * 1.8)
+		bdp := int64(rate * minRTT.Seconds() * 2.2)
 		if bdp < tyazhMinInfl {
 			return tyazhMinInfl
 		}
@@ -577,7 +697,7 @@ func (m *maccServerSession) sendLoop() {
 			return
 		}
 
-		need := float64(len(item.data) + maccOuterHdrLen + maccInnerHdrLen + maccShardHdrLen + 16)
+		need := float64(len(item.data) + maccS2COuterHdrLen + 2 + maccInnerHdrLen + maccShardHdrLen + maccMaxS2CBulkPad + 16)
 		if len(item.data) > 1024 {
 			refillTokens(now)
 			if tokens < need {
@@ -658,12 +778,19 @@ func (m *maccServerSession) sendLoop() {
 	}
 
 	checkRTOAndHealth := func(now time.Time) {
-		rto := minRTT * 2
+		rto := minRTT*2 + 30*time.Millisecond
 		if rto < 160*time.Millisecond {
 			rto = 160 * time.Millisecond
 		}
-		if rto > 280*time.Millisecond {
-			rto = 280 * time.Millisecond
+		if rto > 400*time.Millisecond {
+			rto = 400 * time.Millisecond
+		}
+		fbAge := minRTT * 4
+		if fbAge < 450*time.Millisecond {
+			fbAge = 450 * time.Millisecond
+		}
+		if fbAge > 900*time.Millisecond {
+			fbAge = 900 * time.Millisecond
 		}
 
 		lastFb := time.Unix(0, m.lastFbNs.Load())
@@ -672,11 +799,11 @@ func (m *maccServerSession) sendLoop() {
 			var cooldown time.Duration
 			switch bc {
 			case 1:
-				cooldown = 15 * time.Second
+				cooldown = 20 * time.Second
 			case 2:
-				cooldown = 60 * time.Second
+				cooldown = 90 * time.Second
 			default:
-				cooldown = 5 * time.Minute
+				cooldown = 24 * time.Hour
 			}
 			m.udpDisabledUntil.Store(now.Add(cooldown).UnixNano())
 			m.udpActive.Store(false)
@@ -698,7 +825,7 @@ func (m *maccServerSession) sendLoop() {
 				}
 				continue
 			}
-			if now.Sub(e.firstSentAt) >= 450*time.Millisecond {
+			if now.Sub(e.firstSentAt) >= fbAge {
 				takeForFallback(s)
 				continue
 			}
@@ -773,12 +900,14 @@ type maccClientSession struct {
 	keys         *vesus.MACCKeys
 	tracker      *ckRxTracker
 	decoder      *ckFECDecoder
+	replay       ckReplayWindow
 	fbWakeCh     chan struct{}
 	udpReady     atomic.Bool
 	udpRxBytes   atomic.Uint64
 	fecRecovered atomic.Uint64
 	nacksSent    atomic.Uint64
-	beaconSeq    atomic.Uint32
+	c2sSeq       atomic.Uint32
+	lastUDPC2SNs atomic.Int64
 	closeOnce    sync.Once
 	doneCh       chan struct{}
 }
@@ -824,34 +953,60 @@ func (c *maccClientSession) OnTCPFallbackRelSeq(relSeq uint32) {
 	}
 }
 
-func (c *maccClientSession) sendOneBeacon(buf []byte) {
-	seq := c.beaconSeq.Add(1)
-	pkt := cmSealBeacon(buf[:0], c.keys, c.connID, seq, time.Now().UnixNano())
+func (c *maccClientSession) sendOneBeacon(buf []byte, isPrologue bool) {
+	seq := c.c2sSeq.Add(1)
+	minPad, maxPad := 24, 112
+	if isPrologue {
+		minPad, maxPad = 48, 220
+	}
+	pkt := cmSealBeaconRange(buf[:0], c.keys, seq, time.Now().UnixNano(), minPad, maxPad)
 	_, _ = c.udpConn.Write(pkt)
+	c.lastUDPC2SNs.Store(time.Now().UnixNano())
 }
 
 func (c *maccClientSession) beaconLoop() {
-	var buf [128]byte
-	c.sendOneBeacon(buf[:])
-	for _, delay := range []time.Duration{40 * time.Millisecond, 120 * time.Millisecond} {
+	var buf [600]byte
+	c.sendOneBeacon(buf[:], true)
+
+	initDelays := []time.Duration{
+		time.Duration(45+vesus.RandInt(95)) * time.Millisecond,
+		time.Duration(160+vesus.RandInt(220)) * time.Millisecond,
+	}
+	for _, delay := range initDelays {
 		select {
 		case <-c.doneCh:
 			return
 		case <-time.After(delay):
-			c.sendOneBeacon(buf[:])
+			c.sendOneBeacon(buf[:], true)
 		}
 	}
 
 	for {
-		wait := 1500 * time.Millisecond
-		if time.Since(c.sess.LastTraffic()) > 30*time.Second {
-			wait = 12 * time.Second
+		idle := time.Since(c.sess.LastTraffic())
+		if idle > 120*time.Second {
+			select {
+			case <-c.doneCh:
+				return
+			case <-time.After(20 * time.Second):
+				continue
+			}
+		}
+
+		var wait time.Duration
+		if idle > 30*time.Second {
+			wait = time.Duration(14000+vesus.RandInt(16000)) * time.Millisecond
+		} else {
+			wait = time.Duration(2600+vesus.RandInt(3400)) * time.Millisecond
 		}
 		select {
 		case <-c.doneCh:
 			return
 		case <-time.After(wait):
-			c.sendOneBeacon(buf[:])
+			lastSent := time.Unix(0, c.lastUDPC2SNs.Load())
+			if c.udpReady.Load() && time.Since(lastSent) < wait/2 {
+				continue
+			}
+			c.sendOneBeacon(buf[:], false)
 		}
 	}
 }
@@ -864,8 +1019,11 @@ func (c *maccClientSession) readLoop() {
 		if err != nil {
 			return
 		}
-		cid, wireSeq, plain, ok := cmOpenS2C(plainBuf[:0], c.keys, raw[:n])
-		if !ok || cid != c.connID || len(plain) < maccInnerHdrLen {
+		wireSeq, plain, ok := cmOpenS2C(plainBuf[:0], c.keys, c.connID, raw[:n])
+		if !ok || len(plain) < maccInnerHdrLen {
+			continue
+		}
+		if !c.replay.CheckAndMark(wireSeq) {
 			continue
 		}
 
@@ -921,6 +1079,8 @@ func (c *maccClientSession) onFECRecovered(recShard []byte, now time.Time) {
 func (c *maccClientSession) feedbackLoop() {
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
+	var udpBuf [600]byte
+
 	for {
 		select {
 		case <-c.doneCh:
@@ -936,6 +1096,15 @@ func (c *maccClientSession) feedbackLoop() {
 			c.nacksSent.Add(uint64(len(fb.Nacks)))
 		}
 		payload := encodeFeedback(fb)
+
+		if c.udpReady.Load() && c.udpConn != nil {
+			seq := c.c2sSeq.Add(1)
+			pkt := cmSealFeedback(udpBuf[:0], c.keys, seq, payload)
+			if _, err := c.udpConn.Write(pkt); err == nil {
+				c.lastUDPC2SNs.Store(time.Now().UnixNano())
+				continue
+			}
+		}
 		if err := c.sess.writeFrame(cmdAckFeedback, 0, payload); err != nil {
 			return
 		}

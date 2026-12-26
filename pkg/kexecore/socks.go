@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
 
 func (a *App) handleSocks5(c net.Conn) {
@@ -75,10 +76,20 @@ func (a *App) handleSocks5(c net.Conn) {
 	done := make(chan struct{}, 1)
 	go func() {
 		_, _ = io.Copy(remote, c)
-		_ = remote.Close()
+		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+			_ = remote.SetReadDeadline(time.Now().Add(30 * time.Second))
+		} else {
+			_ = remote.Close()
+		}
 		done <- struct{}{}
 	}()
 	_, _ = io.Copy(c, remote)
-	_ = c.Close()
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	} else {
+		_ = c.Close()
+	}
 	<-done
 }

@@ -48,7 +48,6 @@ func copyToClipboard(text string) error {
 	procEmptyClipboard.Call()
 
 	size := uintptr(len(utf16) * 2)
-	// GMEM_MOVEABLE = 0x0002
 	hMem, _, _ := procGlobalAlloc.Call(0x0002, size)
 	if hMem == 0 {
 		return errors.New("GlobalAlloc failed")
@@ -62,7 +61,6 @@ func copyToClipboard(text string) error {
 	procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&utf16[0])), size)
 	procGlobalUnlock.Call(hMem)
 
-	// CF_UNICODETEXT = 13
 	r, _, _ := procSetClipboardData.Call(13, hMem)
 	if r == 0 {
 		procGlobalFree.Call(hMem)

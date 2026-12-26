@@ -19,10 +19,16 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.zx2c4.com/wintun"
 )
 
-const IP_UNICAST_IF = 31
+const (
+	IP_UNICAST_IF     = 31
+	regOptionVolatile = 0x00000001
+	nrptParentSubkey  = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig`
+	nrptPolicySubkey  = `SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPolicyConfig\KEXE-VPN`
+)
 
 type mibIPForwardRow struct {
 	ForwardDest      uint32
@@ -42,8 +48,13 @@ type mibIPForwardRow struct {
 }
 
 var (
-	modIPHlpAPI      = windows.NewLazySystemDLL("iphlpapi.dll")
-	procGetBestRoute = modIPHlpAPI.NewProc("GetBestRoute")
+	modIPHlpAPI           = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetBestRoute      = modIPHlpAPI.NewProc("GetBestRoute")
+	procGetIpForwardTable = modIPHlpAPI.NewProc("GetIpForwardTable")
+	modDNSAPI             = windows.NewLazySystemDLL("dnsapi.dll")
+	procDnsFlushResolver  = modDNSAPI.NewProc("DnsFlushResolverCache")
+	modAdvapi32           = windows.NewLazySystemDLL("advapi32.dll")
+	procRegCreateKeyExW   = modAdvapi32.NewProc("RegCreateKeyExW")
 )
 
 type Engine struct {
@@ -78,39 +89,151 @@ func preloadWintunDLL() {
 	_, _ = windows.LoadLibrary("wintun.dll")
 }
 
-func FindPhysicalInterface() (uint32, net.IP, error) {
-	conn, err := net.DialTimeout("udp4", "8.8.8.8:53", 2*time.Second)
-	if err != nil {
-		return 0, nil, fmt.Errorf("active network interface not found: %v", err)
+func flushWindowsDNSCache() {
+	if procDnsFlushResolver.Find() == nil {
+		_, _, _ = procDnsFlushResolver.Call()
 	}
-	localIP := conn.LocalAddr().(*net.UDPAddr).IP.To4()
-	conn.Close()
+}
 
+func CleanupWindowsNRPT() {
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptPolicySubkey)
+	flushWindowsDNSCache()
+}
+
+func installWindowsNRPT(dnsServer string) {
+	if pk, _, err := registry.CreateKey(registry.LOCAL_MACHINE, nrptParentSubkey, registry.CREATE_SUB_KEY|registry.SET_VALUE); err == nil {
+		_ = pk.Close()
+	}
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, nrptPolicySubkey)
+	subPtr, err := syscall.UTF16PtrFromString(nrptPolicySubkey)
+	if err != nil {
+		return
+	}
+	var hKey uintptr
+	var disp uint32
+	r1, _, _ := procRegCreateKeyExW.Call(
+		uintptr(registry.LOCAL_MACHINE),
+		uintptr(unsafe.Pointer(subPtr)),
+		0,
+		0,
+		regOptionVolatile,
+		uintptr(registry.SET_VALUE|registry.QUERY_VALUE),
+		0,
+		uintptr(unsafe.Pointer(&hKey)),
+		uintptr(unsafe.Pointer(&disp)),
+	)
+	if r1 != 0 || hKey == 0 {
+		return
+	}
+	k := registry.Key(hKey)
+	_ = k.SetDWordValue("Version", 2)
+	_ = k.SetStringsValue("Name", []string{"."})
+	_ = k.SetStringValue("GenericDNSServers", dnsServer)
+	_ = k.SetDWordValue("ConfigOptions", 0x00000008)
+	_ = k.Close()
+	flushWindowsDNSCache()
+}
+
+func collectPhysicalIPv4Ifaces() (map[uint32]net.IP, uint32, error) {
 	ifaces, err := net.Interfaces()
 	if err != nil {
-		return 0, nil, err
+		return nil, 0, err
 	}
+	phys := make(map[uint32]net.IP)
+	var tunIdx uint32
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+		if strings.Contains(iface.Name, AdapterName) {
+			tunIdx = uint32(iface.Index)
 			continue
 		}
-		if strings.Contains(iface.Name, AdapterName) {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
 			continue
 		}
 		addrs, _ := iface.Addrs()
 		for _, a := range addrs {
-			if ipNet, ok := a.(*net.IPNet); ok && ipNet.IP.To4() != nil && ipNet.IP.To4().Equal(localIP) {
-				return uint32(iface.Index), localIP, nil
+			if ipNet, ok := a.(*net.IPNet); ok {
+				if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
+					phys[uint32(iface.Index)] = v4
+					break
+				}
 			}
 		}
 	}
-	return 0, nil, errors.New("failed to detect physical network adapter index")
+	return phys, tunIdx, nil
+}
+
+func findPhysicalDefaultRoute() (uint32, net.IP, net.IP, error) {
+	phys, _, err := collectPhysicalIPv4Ifaces()
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if len(phys) == 0 {
+		return 0, nil, nil, errors.New("no active physical IPv4 interface")
+	}
+
+	var size uint32
+	_, _, _ = procGetIpForwardTable.Call(0, uintptr(unsafe.Pointer(&size)), 0)
+	if size >= 4 {
+		buf := make([]byte, size+1024)
+		sz := uint32(len(buf))
+		r1, _, _ := procGetIpForwardTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&sz)), 0)
+		if r1 == 0 {
+			num := binary.LittleEndian.Uint32(buf[0:4])
+			rowSize := uint32(unsafe.Sizeof(mibIPForwardRow{}))
+			if num > 0 && uint32(len(buf)) >= 4+num*rowSize {
+				rows := unsafe.Slice((*mibIPForwardRow)(unsafe.Pointer(&buf[4])), num)
+				found := false
+				var bestMetric uint32 = ^uint32(0)
+				var bestIdx uint32
+				var bestGW net.IP
+				for i := range rows {
+					r := &rows[i]
+					if r.ForwardDest != 0 || r.ForwardMask != 0 {
+						continue
+					}
+					if _, ok := phys[r.ForwardIfIndex]; !ok {
+						continue
+					}
+					if !found || r.ForwardMetric1 < bestMetric {
+						found = true
+						bestMetric = r.ForwardMetric1
+						bestIdx = r.ForwardIfIndex
+						var gw [4]byte
+						binary.LittleEndian.PutUint32(gw[:], r.ForwardNextHop)
+						bestGW = net.IPv4(gw[0], gw[1], gw[2], gw[3])
+					}
+				}
+				if found {
+					return bestIdx, phys[bestIdx], bestGW, nil
+				}
+			}
+		}
+	}
+
+	conn, err := net.DialTimeout("udp4", "8.8.8.8:53", 2*time.Second)
+	if err != nil {
+		return 0, nil, nil, fmt.Errorf("active network interface not found: %v", err)
+	}
+	localIP := conn.LocalAddr().(*net.UDPAddr).IP.To4()
+	conn.Close()
+	for idx, ip := range phys {
+		if ip.Equal(localIP) {
+			return idx, ip, nil, nil
+		}
+	}
+	return 0, nil, nil, errors.New("failed to detect physical network adapter index")
+}
+
+func FindPhysicalInterface() (uint32, net.IP, error) {
+	idx, ip, _, err := findPhysicalDefaultRoute()
+	return idx, ip, err
 }
 
 func FindPhysicalGateway(destIP net.IP) (net.IP, uint32, error) {
 	if destIP == nil || destIP.To4() == nil {
 		destIP = net.IPv4(8, 8, 8, 8)
 	}
+	_, tunIdx, _ := collectPhysicalIPv4Ifaces()
 	v4 := destIP.To4()
 	destAddr := binary.LittleEndian.Uint32(v4)
 	var row mibIPForwardRow
@@ -119,13 +242,16 @@ func FindPhysicalGateway(destIP net.IP) (net.IP, uint32, error) {
 		0,
 		uintptr(unsafe.Pointer(&row)),
 	)
-	if r1 != 0 {
-		return nil, 0, fmt.Errorf("GetBestRoute(%d): %v", r1, err)
+	if r1 == 0 && (tunIdx == 0 || row.ForwardIfIndex != tunIdx) {
+		var gw [4]byte
+		binary.LittleEndian.PutUint32(gw[:], row.ForwardNextHop)
+		gwIP := net.IPv4(gw[0], gw[1], gw[2], gw[3])
+		return gwIP, row.ForwardIfIndex, nil
 	}
-	var gw [4]byte
-	binary.LittleEndian.PutUint32(gw[:], row.ForwardNextHop)
-	gwIP := net.IPv4(gw[0], gw[1], gw[2], gw[3])
-	return gwIP, row.ForwardIfIndex, nil
+	if idx, _, gwIP, ferr := findPhysicalDefaultRoute(); ferr == nil && gwIP != nil {
+		return gwIP, idx, nil
+	}
+	return nil, 0, fmt.Errorf("GetBestRoute(%d): %v", r1, err)
 }
 
 func NewBoundDialer(ifIndex uint32, localIP net.IP, timeout time.Duration) *net.Dialer {
@@ -301,6 +427,7 @@ func StartWithInterface(
 	})
 
 	postWG.Wait()
+	installWindowsNRPT(TunGateway)
 	return eng, nil
 }
 
@@ -335,6 +462,7 @@ func (e *Engine) pumpTunToStack() {
 
 func (e *Engine) Stop() {
 	e.stopOnce.Do(func() {
+		CleanupWindowsNRPT()
 		e.cancel()
 		var wg sync.WaitGroup
 		wg.Add(2)

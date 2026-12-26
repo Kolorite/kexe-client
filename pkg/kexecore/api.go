@@ -3,6 +3,7 @@ package kexecore
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -35,7 +36,8 @@ func (a *App) checkAuth(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "forbidden host", http.StatusForbidden)
 		return false
 	}
-	if r.Header.Get("X-Kexe-Token") != a.apiToken {
+	gotTok := r.Header.Get("X-Kexe-Token")
+	if len(gotTok) != len(a.apiToken) || subtle.ConstantTimeCompare([]byte(gotTok), []byte(a.apiToken)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return false
 	}
@@ -54,6 +56,9 @@ func (a *App) startLocalAPI() (string, error) {
 	var rawTok [16]byte
 	_, _ = rand.Read(rawTok[:])
 	a.apiToken = hex.EncodeToString(rawTok[:])
+	var rawBoot [16]byte
+	_, _ = rand.Read(rawBoot[:])
+	a.bootToken = hex.EncodeToString(rawBoot[:])
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -71,6 +76,16 @@ func (a *App) startLocalAPI() (string, error) {
 		c := a.cfg
 		a.cfgMu.RUnlock()
 
+		activeTransport := "tcp"
+		for _, p := range c.Profiles {
+			if p.ID == c.ActiveProfileID {
+				if p.Transport == "macc" {
+					activeTransport = "macc"
+				}
+				break
+			}
+		}
+
 		activePairs := 0
 		maccUDPActive := false
 		var maccUDPRx, maccFECRec, maccNacks uint64
@@ -81,6 +96,9 @@ func (a *App) startLocalAPI() (string, error) {
 		for i := 0; i < PoolSize; i++ {
 			if a.pool[i] != nil && a.pool[i].sess != nil && !a.pool[i].sess.IsClosed() {
 				activePairs++
+				if a.pool[i].useMACC {
+					activeTransport = "macc"
+				}
 				if a.pool[i].sess.IsMACCActive() {
 					maccUDPActive = true
 				}
@@ -123,6 +141,7 @@ func (a *App) startLocalAPI() (string, error) {
 			"active_mirror":      curMirror,
 			"active_endpoint":    curEndpoint,
 			"active_cipher":      curCipher,
+			"active_transport":   activeTransport,
 			"macc_udp_active":    maccUDPActive,
 			"macc_udp_rx":        maccUDPRx,
 			"macc_fec_recovered": maccFECRec,
@@ -242,6 +261,16 @@ func (a *App) startLocalAPI() (string, error) {
 		}
 		a.deployRunning = true
 		req.Lang = a.GetLang()
+		sshPort := strings.TrimSpace(req.SSHPort)
+		if sshPort == "" {
+			sshPort = "22"
+		}
+		sshKey := strings.ToLower(strings.TrimSpace(req.Host)) + ":" + sshPort
+		a.cfgMu.RLock()
+		if a.cfg.KnownSSHHosts != nil {
+			req.KnownFingerprint = a.cfg.KnownSSHHosts[sshKey]
+		}
+		a.cfgMu.RUnlock()
 		a.deployLogs = []string{a.Tr("Старт автоустановки MASS Server "+ProtocolVersion+"...", "Starting MASS Server "+ProtocolVersion+" deployment...")}
 		a.deployErr = ""
 		a.deployDone = false
@@ -266,6 +295,10 @@ func (a *App) startLocalAPI() (string, error) {
 			a.deployDone = true
 			a.deployMu.Unlock()
 
+			transport := "tcp"
+			if res.UDPPort > 0 {
+				transport = "macc"
+			}
 			p := Profile{
 				ID:          newID(),
 				Name:        res.Name,
@@ -275,6 +308,8 @@ func (a *App) startLocalAPI() (string, error) {
 				Fingerprint: "firefox",
 				Secret:      res.Secret,
 				Pacing:      true,
+				Transport:   transport,
+				UDPPort:     res.UDPPort,
 			}
 			p.normalize()
 			a.cfgMu.Lock()
@@ -289,6 +324,12 @@ func (a *App) startLocalAPI() (string, error) {
 			}
 			if !updated {
 				a.cfg.Profiles = append(a.cfg.Profiles, p)
+			}
+			if res.HostFingerprint != "" {
+				if a.cfg.KnownSSHHosts == nil {
+					a.cfg.KnownSSHHosts = make(map[string]string)
+				}
+				a.cfg.KnownSSHHosts[sshKey] = res.HostFingerprint
 			}
 			a.cfg.ActiveProfileID = p.ID
 			a.activePortIdx.Store(0)
@@ -320,13 +361,23 @@ func (a *App) startLocalAPI() (string, error) {
 		}
 		a.deployRunning = true
 		req.Lang = a.GetLang()
+		sshPort := strings.TrimSpace(req.SSHPort)
+		if sshPort == "" {
+			sshPort = "22"
+		}
+		sshKey := strings.ToLower(strings.TrimSpace(req.Host)) + ":" + sshPort
+		a.cfgMu.RLock()
+		if a.cfg.KnownSSHHosts != nil {
+			req.KnownFingerprint = a.cfg.KnownSSHHosts[sshKey]
+		}
+		a.cfgMu.RUnlock()
 		a.deployLogs = []string{a.Tr("Старт удаления MASS Server с VDS...", "Starting MASS Server removal from VPS...")}
 		a.deployErr = ""
 		a.deployDone = false
 		a.deployMu.Unlock()
 
 		go func() {
-			err := deployer.Uninstall(req, func(msg string) {
+			fp, err := deployer.Uninstall(req, func(msg string) {
 				a.deployMu.Lock()
 				a.deployLogs = append(a.deployLogs, msg)
 				a.deployMu.Unlock()
@@ -343,6 +394,15 @@ func (a *App) startLocalAPI() (string, error) {
 			}
 			a.deployDone = true
 			a.deployMu.Unlock()
+			if fp != "" {
+				a.cfgMu.Lock()
+				if a.cfg.KnownSSHHosts == nil {
+					a.cfg.KnownSSHHosts = make(map[string]string)
+				}
+				a.cfg.KnownSSHHosts[sshKey] = fp
+				saveConfig(a.configFilePath, a.cfg)
+				a.cfgMu.Unlock()
+			}
 		}()
 
 		w.WriteHeader(http.StatusOK)
@@ -668,10 +728,6 @@ func (a *App) startLocalAPI() (string, error) {
 			}
 		}
 		info, err := checkGithubUpdate(Version, dialCtx)
-		if err != nil && dialCtx != nil {
-			// Fallback to direct if tunnel stream failed transiently.
-			info, err = checkGithubUpdate(Version, nil)
-		}
 		if err != nil {
 			http.Error(w, a.Tr("Не удалось проверить обновления", "Failed to check updates"), 502)
 			return
@@ -906,6 +962,11 @@ func (a *App) startLocalAPI() (string, error) {
 			http.Error(w, "forbidden host", http.StatusForbidden)
 			return
 		}
+		gotBoot := r.URL.Query().Get("k")
+		if len(gotBoot) != len(a.bootToken) || subtle.ConstantTimeCompare([]byte(gotBoot), []byte(a.bootToken)) != 1 {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		data, err := webFS.ReadFile("web/index.html")
 		if err != nil {
 			http.NotFound(w, r)
@@ -922,6 +983,8 @@ func (a *App) startLocalAPI() (string, error) {
 			lang = "en"
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 		html := strings.ReplaceAll(string(data), "__API_TOKEN__", a.apiToken)
 		html = strings.ReplaceAll(html, "__THEME__", theme)
 		html = strings.ReplaceAll(html, "__LANG__", lang)
@@ -929,5 +992,5 @@ func (a *App) startLocalAPI() (string, error) {
 	})
 
 	go http.Serve(ln, mux)
-	return "http://" + ln.Addr().String(), nil
+	return "http://" + ln.Addr().String() + "/?k=" + a.bootToken, nil
 }

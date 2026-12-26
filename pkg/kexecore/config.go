@@ -22,35 +22,49 @@ type Profile struct {
 	Fingerprint string `json:"fingerprint"`
 	Secret      string `json:"secret"`
 	Pacing      bool   `json:"pacing"`
+	Transport   string `json:"transport,omitempty"`
+	UDPPort     int    `json:"udp_port,omitempty"`
 }
 
 func (p *Profile) normalize() {
-	if p.Fingerprint == "" {
+	if strings.EqualFold(strings.TrimSpace(p.Fingerprint), "chrome") {
+		p.Fingerprint = "chrome"
+	} else {
 		p.Fingerprint = "firefox"
 	}
-	if p.SNI == "" {
-		p.SNI = "www.asus.com, www.amd.com, www.yahoo.com, www.nvidia.com, www.samsung.com, www.logitech.com, www.sony.com, www.dell.com, www.hp.com, www.intel.com"
+	if strings.TrimSpace(p.SNI) == "" {
+		p.SNI = "www.asus.com"
 	}
 	p.ExtraPorts = strings.TrimSpace(p.ExtraPorts)
+	switch strings.ToLower(strings.TrimSpace(p.Transport)) {
+	case "macc", "udp":
+		p.Transport = "macc"
+	default:
+		p.Transport = "tcp"
+	}
+	if p.UDPPort < 0 || p.UDPPort > 65535 {
+		p.UDPPort = 0
+	}
 }
 
 type Config struct {
-	ActiveProfileID string    `json:"active_profile_id"`
-	Profiles        []Profile `json:"profiles"`
-	Mode            string    `json:"mode"`
-	Theme           string    `json:"theme"`
-	Lang            string    `json:"lang"`
-	AutoStart       bool      `json:"autostart"`
-	Notifications   bool      `json:"notifications"`
-	RoutingPreset   string    `json:"routing_preset"`
-	PresetVersion   int       `json:"preset_version,omitempty"`
-	SocksAddr       string    `json:"socks_addr"`
-	DoHURLs         []string  `json:"doh_urls"`
-	LvesPlus        bool      `json:"lves_plus"`
-	ForceDirect     []string  `json:"force_direct"`
-	ForceVPN        []string  `json:"force_vpn"`
-	ExcludedApps    []string  `json:"excluded_apps,omitempty"`
-	AppSplitMode    string    `json:"app_split_mode,omitempty"`
+	ActiveProfileID string            `json:"active_profile_id"`
+	Profiles        []Profile         `json:"profiles"`
+	Mode            string            `json:"mode"`
+	Theme           string            `json:"theme"`
+	Lang            string            `json:"lang"`
+	AutoStart       bool              `json:"autostart"`
+	Notifications   bool              `json:"notifications"`
+	RoutingPreset   string            `json:"routing_preset"`
+	PresetVersion   int               `json:"preset_version,omitempty"`
+	SocksAddr       string            `json:"socks_addr"`
+	DoHURLs         []string          `json:"doh_urls"`
+	LvesPlus        bool              `json:"lves_plus"`
+	ForceDirect     []string          `json:"force_direct"`
+	ForceVPN        []string          `json:"force_vpn"`
+	ExcludedApps    []string          `json:"excluded_apps,omitempty"`
+	AppSplitMode    string            `json:"app_split_mode,omitempty"`
+	KnownSSHHosts   map[string]string `json:"known_ssh_hosts,omitempty"`
 }
 
 func presetRules(preset string) ([]string, []string) {
@@ -135,7 +149,7 @@ func loadConfig(path string, plat Platform) Config {
 		PresetVersion:   0,
 		SocksAddr:       "127.0.0.1:1080",
 		DoHURLs:         lves.DefaultDoH,
-		LvesPlus:        true,
+		LvesPlus:        false,
 		ForceDirect:     []string{},
 		ForceVPN:        []string{},
 		ExcludedApps:    []string{},
@@ -195,6 +209,9 @@ func loadConfig(path string, plat Platform) Config {
 	}
 	if def.AppSplitMode != "include" {
 		def.AppSplitMode = "exclude"
+	}
+	if def.KnownSSHHosts == nil {
+		def.KnownSSHHosts = make(map[string]string)
 	}
 
 	if len(def.Profiles) == 0 {

@@ -17,7 +17,7 @@ func TestBuildIPv6RejectTCP(t *testing.T) {
 	binary.BigEndian.PutUint16(syn[42:44], 443)
 	binary.BigEndian.PutUint32(syn[44:48], 100)
 	syn[52] = 0x50
-	syn[53] = 0x02 // SYN
+	syn[53] = 0x02
 
 	rej := buildIPv6Reject(syn)
 	if len(rej) != 60 {

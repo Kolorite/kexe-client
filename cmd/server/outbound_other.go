@@ -133,7 +133,7 @@ func dialWithPolicy(dialer *net.Dialer, proto4, proto6, addr string) (net.Conn, 
 			return dialIPList(dialer, proto6, v6s, port)
 		}
 		return dialIPList(dialer, proto6, v6s, port)
-	default: // prefer4: IPv4 first, IPv6 only if no A record or no IPv4 route
+	default:
 		if len(v4s) > 0 {
 			conn, derr := dialIPList(dialer, proto4, v4s, port)
 			if derr == nil || len(v6s) == 0 {

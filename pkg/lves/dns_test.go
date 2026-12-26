@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -47,7 +48,6 @@ func TestHandleRawDNSForwardsSRVAndTXTThroughTunnel(t *testing.T) {
 				if _, err := io.ReadFull(c2, req); err != nil {
 					return
 				}
-				// Echo a valid DNS response header back.
 				rep := append([]byte(nil), req...)
 				rep[2] = 0x81
 				rep[3] = 0x80
@@ -60,7 +60,7 @@ func TestHandleRawDNSForwardsSRVAndTXTThroughTunnel(t *testing.T) {
 		},
 	)
 
-	for _, qt := range []uint16{16, 33} { // TXT, SRV
+	for _, qt := range []uint16{16, 33} {
 		q := buildSimpleQuery("_minecraft._tcp.example.org", qt)
 		resp := r.HandleRawDNS(q)
 		if len(resp) < 12 || (resp[3]&0x0F) != 0 {
@@ -85,7 +85,6 @@ func TestHandleRawDNSNoDirectDoHLeakWhileVPNActive(t *testing.T) {
 	r.SetSplitHooks(
 		func(host string) bool { return false },
 		func(target string) (net.Conn, error) {
-			// Active VPN tunnel, but stream timed out/errored.
 			return nil, errors.New("tunnel timeout")
 		},
 	)
@@ -97,5 +96,66 @@ func TestHandleRawDNSNoDirectDoHLeakWhileVPNActive(t *testing.T) {
 	}
 	if len(resp) < 12 || (resp[3]&0x0F) != 2 {
 		t.Fatalf("expected SERVFAIL (rcode=2) when tunnel DNS fails, got rcode=%d", resp[3]&0x0F)
+	}
+}
+
+func TestHandleRawDNSMultiplexesConcurrentQueries(t *testing.T) {
+	r := NewResolver(nil)
+	var dials atomic.Int32
+
+	r.SetSplitHooks(
+		func(host string) bool { return false },
+		func(target string) (net.Conn, error) {
+			dials.Add(1)
+			c1, c2 := net.Pipe()
+			go func() {
+				defer c2.Close()
+				for {
+					var lb [2]byte
+					if _, err := io.ReadFull(c2, lb[:]); err != nil {
+						return
+					}
+					n := int(binary.BigEndian.Uint16(lb[:]))
+					req := make([]byte, n)
+					if _, err := io.ReadFull(c2, req); err != nil {
+						return
+					}
+					rep := append([]byte(nil), req...)
+					rep[2] = 0x81
+					rep[3] = 0x80
+					out := make([]byte, 2+len(rep))
+					binary.BigEndian.PutUint16(out[:2], uint16(len(rep)))
+					copy(out[2:], rep)
+					if _, err := c2.Write(out); err != nil {
+						return
+					}
+				}
+			}()
+			return c1, nil
+		},
+	)
+	defer r.CloseTunnel()
+
+	const total = 10
+	var wg sync.WaitGroup
+	errs := make(chan string, total)
+	for i := 0; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			q := buildSimpleQuery("mux"+string(rune('a'+idx))+".example.org", 16)
+			resp := r.HandleRawDNS(q)
+			if len(resp) < 12 || resp[0] != q[0] || resp[1] != q[1] {
+				errs <- "bad DNS response or TX ID mismatch"
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatal(e)
+	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("expected 1 multiplexed DNS tunnel stream for %d queries, got %d dials", total, got)
 	}
 }

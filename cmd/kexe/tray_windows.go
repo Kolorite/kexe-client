@@ -123,7 +123,6 @@ var (
 	trayWndProcCB       uintptr
 )
 
-// ensureSingleInstance wakes the existing window and prevents duplicate tray processes.
 func ensureSingleInstance(windowTitle string) bool {
 	namePtr, err := syscall.UTF16PtrFromString("Local\\KEXE_MASS_SINGLE_INSTANCE_V1")
 	if err != nil {
@@ -190,7 +189,6 @@ func initTray(hwnd uintptr, app *kexecore.App, onToggle func(), onExit func()) {
 	trayOnToggle = onToggle
 	trayOnExit = onExit
 
-	// Allow non-elevated shortcut launches to wake an elevated window (UIPI).
 	if procChangeWindowMessageFilterEx.Find() == nil {
 		procChangeWindowMessageFilterEx.Call(hwnd, wmShowApp, msgfltAllow, 0)
 	}

@@ -45,7 +45,7 @@ const I18N = {
     qr_cam_btn: "Камера",
     qr_file_btn: "Фото / скрин",
     qr_cam_hint: "Наведите камеру на QR-код mass://",
-    qr_no_cam: "Камера недоступна — выберите скриншот или фото",
+    qr_no_cam: "Камера недоступна, выберите скриншот или фото",
     qr_decoding: "Распознаю QR-код...",
     qr_not_mass: "QR распознан, но это не ключ mass://",
     qr_bad: "Не удалось распознать QR-код",
@@ -60,14 +60,17 @@ const I18N = {
     lbl_name: "Название",
     ph_name: "Мой сервер",
     lbl_ip_port: "IP и порт",
-    lbl_backup_ports: "Запасные порты",
+    lbl_transport: "Транспорт",
+    tr_tcp: "TCP Stealth (рекомендуется)",
+    tr_macc: "MACC UDP (ускорение)",
+    lbl_udp_port: "Выделенный UDP порт MACC (0 = порт сервера)",
     lbl_fp: "uTLS отпечаток",
     fp_firefox: "Firefox (рекомендуется)",
-    lbl_mirrors: "Зеркала MESS (через запятую)",
+    lbl_mirrors: "Зеркало MESS (1 фиксированный SNI)",
     lbl_secret: "Секретный ключ TOSHUS-MESS",
     lbl_pacing: "Шейпинг пауз между пакетами (Pacing)",
     btn_save_prof: "Сохранить изменения",
-    dp_title: "Установка MASS Server 2.5 на VDS",
+    dp_title: "Установка MASS Server 2.7 на VDS",
     dp_host: "SSH IP сервера",
     dp_port: "SSH порт",
     dp_user: "Логин",
@@ -75,20 +78,22 @@ const I18N = {
     ph_dp_pass: "Пароль от VPS",
     dp_bind: "Bind IP (если 2-й IP)",
     ph_dp_bind: "Пусто = все IP",
-    dp_listen: "Порт (0 = авто 443 + доп.)",
+    dp_listen: "Порт (0 = авто 443)",
     dp_domain: "Домен (пусто = по IP)",
     ph_dp_domain: "Не требуется",
-    dp_mirror: "Зеркало MESS",
+    dp_mirror: "Зеркало MESS (auto = сосед по ASN)",
     dp_out_ip: 'Исходящий IP сервера',
     dp_out_prefer4: 'IPv4 приоритет (рекомендуется)',
     dp_out_only4: 'Только IPv4',
     dp_out_auto: 'Авто (IPv4 + IPv6)',
+    dp_enable_udp: "Включить MACC UDP (ускорение)",
+    dp_enable_udp_hint: "Выделенный высокий UDP-порт. Выкл = чистый TCP Stealth (тише на мобильном ТСПУ).",
     btn_uninstall: 'Удалить MASS Server с VDS',
     btn_uninstalling: 'Удаление...',
     confirm_uninstall: 'Удалить MASS Server с этого VDS и освободить все его порты?',
-    btn_deploy: "Установить MASS Server 2.5",
+    btn_deploy: "Установить MASS Server 2.7",
     btn_deploying: "Установка...",
-    dp_ready: "Готов к установке MASS 2.5 Asymmetric (X25519 PFS, AES-128-GCM / ChaCha20, тюнинг ядра под нагрузку). При обновлении сохранит текущий ключ.",
+    dp_ready: "Готов к установке MASS 2.7 (1 IP = 1 SNI = 1 порт, подбор незаблокированного соседа по ASN, SSH TOFU). При обновлении сохранит текущий ключ.",
     rt_title: "Маршрутизация LVES+ и POLNUG",
     btn_clear_cache: "Сброс кэша",
     rt_apps_title: "Приложения и VPN",
@@ -98,7 +103,7 @@ const I18N = {
     rt_apps_sub_inc: "Только через VPN: ",
     apps_mode_exclude: "Мимо VPN",
     apps_mode_include: "Только через VPN",
-    apps_hint_exclude: "Отмеченные приложения идут напрямую (банки, такси), всё остальное — через KEXE.",
+    apps_hint_exclude: "Отмеченные приложения идут напрямую (банки, такси), всё остальное через KEXE.",
     apps_hint_include: "Через KEXE идут только отмеченные приложения, остальной телефон идёт напрямую.",
     set_autostart_title_android: "Автозапуск при старте телефона",
     set_autostart_on_android: "Включён (подключает VPN после загрузки)",
@@ -128,12 +133,12 @@ const I18N = {
     logs_title: "Журнал событий",
     btn_copy: "Копировать",
     btn_clear: "Очистить",
-    info_title: "Спецификация · KEXE / MASS 2.5 Asymmetric",
-    spec_mass: "Асимметричный мультиплексированный транспорт. Исходящий трафик и реалтайм UDP (звонки, Discord, DNS) идут по TCP:443, а скачивание — по UDP с пейсингом TYAZH, восстановлением потерь XOR-FEC и автоматическим откатом на TCP, если сеть режет UDP.",
-    spec_kexe: "Клиент MASS под Windows и Android на общем Go-ядре. Поднимает системный TUN (Wintun / VpnService + gVisor) с мгновенным сбросом IPv6 и QUIC UDP:443, восстанавливает пул при смене сети и умеет разворачивать сервер на VDS по SSH.",
-    spec_toshus: "Слой рукопожатия и авторизации. Проксирует реальный TLS 1.3 к внешнему зеркалу с проверкой сертификата, выполняет обмен ключами X25519 (PFS) и согласование шифра; неавторизованные подключения ограничиваются по объёму и времени.",
-    spec_vesus: "Шифрование и оформление потока. Автоматически выбирает аппаратный AES-128-GCM или ChaCha20-Poly1305 (для 32-бит ARM), использует неявный counter-nonce, держит размер TLS-записей в пределах RFC 8446 и маскирует заголовки MACC UDP.",
-    spec_lves: "Локальный Split-DNS. Домены из списка Direct резолвятся напрямую, остальные запросы (включая TXT, SRV, MX) идут строго внутри туннеля без отката на провайдерский DoH; записи AAAA и HTTPS подавляются.",
+    info_title: "Спецификация · KEXE / MASS 2.7",
+    spec_mass: "Скрытый мультиплексированный транспорт: по умолчанию работает в режиме TCP Stealth (1 IP = 1 SNI = 1 порт, ленивый 2-й канал под нагрузкой), а опциональный MACC UDP ускоряет скачивание на выделенном высоком порту с ротацией токенов, UDP ACK, XOR-FEC, TYAZH и откатом на TCP.",
+    spec_kexe: "Клиент MASS под Windows и Android на общем Go-ядре. Системный TUN (Wintun + NRPT против DNS-утечек / VpnService с поддержкой Lockdown + gVisor), мгновенный сброс IPv6 и QUIC UDP:443, пересборка пула при смене сети и SSH-деплоер с TOFU и проверкой зеркал из РФ.",
+    spec_toshus: "Слой рукопожатия 2.7 с HMAC-меткой в ClientHello.SessionID: сканеры с первого пакета уходят в сырой TCP-прокси без оракулов, на чужой SNI отдаётся alert unrecognized_name, для своих: X25519 PFS с замаскированными метаданными и многофрагментный HelloSplit.",
+    spec_vesus: "Потоковое шифрование (AES-128-GCM / ChaCha20-Poly1305) с неявным counter-nonce, Vision-декаплером против TLS-in-TLS, 256-битным anti-replay окном и однородной обфускацией MACC UDP без статичных байтов.",
+    spec_lves: "Локальный Split-DNS на одном долгоживущем мультиплексированном стриме. Direct-домены резолвятся напрямую, остальные (A, TXT, SRV, MX) идут строго через туннель; AAAA и HTTPS подавляются.",
     spec_lves_plus: "Пробник доступности для экономии трафика VDS. Проверяет незнакомые домены напрямую на блокировку и 16 КБ троттлинг: доступные идут мимо сервера, заблокированные кэшируются и уходят в MASS. Для максимальной приватности отключается.",
     spec_polnug: "Маршрутизатор раздельного туннелирования. Разводит соединения по правилам Direct и MASS (домены, IP и CIDR-подсети), поддерживает пресеты, JSON-экспорт и выбор приложений на Android.",
     set_title: "Настройки KEXE",
@@ -183,7 +188,7 @@ const I18N = {
     toast_mode_socks: "Режим: SOCKS5",
     toast_no_core: "Нет связи с ядром KEXE",
     toast_dp_fields: "Введи IP сервера и пароль root",
-    toast_dp_done: "Сервер MASS 2.5 Asymmetric установлен",
+    toast_dp_done: "Сервер MASS 2.7 установлен",
     toast_uninstall_done: "MASS Server удалён с VDS",
     toast_prof_switched: "Сервер переключён",
     toast_prof_selected: "Выбран: ",
@@ -236,7 +241,7 @@ const I18N = {
     qr_cam_btn: "Camera",
     qr_file_btn: "Photo / Image",
     qr_cam_hint: "Point camera at a mass:// QR code",
-    qr_no_cam: "Camera unavailable — pick a photo or screenshot",
+    qr_no_cam: "Camera unavailable, pick a photo or screenshot",
     qr_decoding: "Decoding QR code...",
     qr_not_mass: "QR decoded, but it is not a mass:// key",
     qr_bad: "Could not recognize QR code",
@@ -251,14 +256,17 @@ const I18N = {
     lbl_name: "Name",
     ph_name: "My Server",
     lbl_ip_port: "IP & Port",
-    lbl_backup_ports: "Backup Ports",
+    lbl_transport: "Transport",
+    tr_tcp: "TCP Stealth (recommended)",
+    tr_macc: "MACC UDP (boost)",
+    lbl_udp_port: "Dedicated MACC UDP Port (0 = server port)",
     lbl_fp: "uTLS Fingerprint",
     fp_firefox: "Firefox (recommended)",
-    lbl_mirrors: "MESS Mirrors (comma-separated)",
+    lbl_mirrors: "MESS Mirror (1 pinned SNI)",
     lbl_secret: "TOSHUS-MESS Secret Key",
     lbl_pacing: "Packet Pacing (inter-packet jitter)",
     btn_save_prof: "Save Changes",
-    dp_title: "Deploy MASS Server 2.5 to VPS",
+    dp_title: "Deploy MASS Server 2.7 to VPS",
     dp_host: "Server SSH IP",
     dp_port: "SSH Port",
     dp_user: "Username",
@@ -266,20 +274,22 @@ const I18N = {
     ph_dp_pass: "VPS root password",
     dp_bind: "Bind IP (optional)",
     ph_dp_bind: "Empty = all IPs",
-    dp_listen: "Port (0 = auto 443 + backup)",
+    dp_listen: "Port (0 = auto 443)",
     dp_domain: "Domain (optional)",
     ph_dp_domain: "Not required",
-    dp_mirror: "MESS Mirror",
+    dp_mirror: "MESS Mirror (auto = ASN neighbor)",
     dp_out_ip: 'Server outbound IP',
     dp_out_prefer4: 'Prefer IPv4 (recommended)',
     dp_out_only4: 'IPv4 only',
     dp_out_auto: 'Auto (IPv4 + IPv6)',
+    dp_enable_udp: "Enable MACC UDP (download boost)",
+    dp_enable_udp_hint: "Dedicated high UDP port. Off = pure TCP Stealth (quieter on mobile DPI).",
     btn_uninstall: 'Uninstall MASS Server from VPS',
     btn_uninstalling: 'Removing...',
     confirm_uninstall: 'Remove MASS Server from this VPS and free all its ports?',
-    btn_deploy: "Deploy MASS Server 2.5",
+    btn_deploy: "Deploy MASS Server 2.7",
     btn_deploying: "Deploying...",
-    dp_ready: "Ready to deploy MASS 2.5 Asymmetric (X25519 PFS, AES-128-GCM / ChaCha20, high-load kernel tuning). Preserves existing key on upgrade.",
+    dp_ready: "Ready to deploy MASS 2.7 (1 IP = 1 SNI = 1 port, verified same-ASN mirror probe, SSH TOFU). Preserves existing key on upgrade.",
     rt_title: "LVES+ & POLNUG Routing",
     btn_clear_cache: "Clear Cache",
     rt_apps_title: "Per-App VPN",
@@ -319,12 +329,12 @@ const I18N = {
     logs_title: "Event Log",
     btn_copy: "Copy",
     btn_clear: "Clear",
-    info_title: "Specification · KEXE / MASS 2.5 Asymmetric",
-    spec_mass: "Asymmetric multiplexed transport. Uplink and real-time UDP flows (calls, Discord, DNS) run over TCP:443, while downloads use UDP with TYAZH pacing, XOR-FEC loss recovery, and automatic TCP fallback when UDP is blocked.",
-    spec_kexe: "Windows and Android client built on a shared Go core. Runs system TUN (Wintun / VpnService + gVisor) with instant IPv6 and QUIC UDP:443 reject, recovers tunnels on network switch, and deploys VPS servers over SSH.",
-    spec_toshus: "Handshake and authentication layer. Mirrors real TLS 1.3 to an external site with certificate verification, runs X25519 PFS key exchange and cipher negotiation, and caps unauthenticated traffic by size and duration.",
-    spec_vesus: "Stream encryption and framing. Auto-selects hardware AES-128-GCM or ChaCha20-Poly1305 (32-bit ARM), uses implicit counter-nonces, keeps TLS records within RFC 8446 limits, and protects MACC UDP headers.",
-    spec_lves: "Local Split-DNS resolver. Direct domains resolve locally; all other queries (including TXT, SRV, MX) stay inside the tunnel with no ISP DoH fallback; AAAA and HTTPS records are suppressed.",
+    info_title: "Specification · KEXE / MASS 2.7",
+    spec_mass: "Stealth multiplexed transport: defaults to TCP Stealth (1 IP = 1 SNI = 1 port, lazy 2nd channel under load), with opt-in MACC UDP acceleration on a dedicated high port using rotating tokens, UDP ACK, XOR-FEC, TYAZH, and TCP fallback.",
+    spec_kexe: "Windows and Android client on a shared Go core. System TUN (Wintun + NRPT anti-DNS-leak / VpnService with Lockdown support + gVisor), instant IPv6 and QUIC UDP:443 reject, network-change recovery, and TOFU SSH deployer with live client mirror verification.",
+    spec_toshus: "TOSHUS 2.7 with ClientHello.SessionID HMAC pre-auth: active probes shunt straight to a zero-parsing raw TCP proxy, foreign SNIs receive unrecognized_name alert, and authenticated clients use X25519 PFS with masked metadata and multi-fragment HelloSplit.",
+    spec_vesus: "Stream AEAD (AES-128-GCM / ChaCha20-Poly1305) with implicit counter-nonces, Vision-like anti-TLS-in-TLS decoupler, 256-packet anti-replay window, and uniform MACC UDP obfuscation with zero static bytes.",
+    spec_lves: "Local Split-DNS over a single persistent multiplexed tunnel stream. Direct domains resolve locally; all other queries (A, TXT, SRV, MX) stay strictly inside the tunnel; AAAA and HTTPS are suppressed.",
     spec_lves_plus: "Reachability probe to save VPS bandwidth. Tests unknown domains directly for blocking or 16 KB throttling: reachable hosts go direct, blocked ones are cached and routed through MASS. Turn off for maximum privacy.",
     spec_polnug: "Split-tunneling policy router. Matches traffic against Direct and MASS rules (domains, IPs, and CIDR subnets), with region presets, JSON import/export, and per-app selection on Android.",
     set_title: "KEXE Settings",
@@ -374,7 +384,7 @@ const I18N = {
     toast_mode_socks: "Mode: SOCKS5",
     toast_no_core: "Lost connection to KEXE core",
     toast_dp_fields: "Enter server IP and root password",
-    toast_dp_done: "MASS Server 2.5 deployed",
+    toast_dp_done: "MASS Server 2.7 deployed",
     toast_uninstall_done: "MASS Server removed from VPS",
     toast_prof_switched: "Server switched",
     toast_prof_selected: "Selected: ",
@@ -509,14 +519,24 @@ function showProfList() {
   document.getElementById('profListView').classList.add('show');
 }
 
+function syncUdpPortVisibility() {
+  const tr = document.getElementById('edTransport')?.value || 'tcp';
+  const wrap = document.getElementById('edUdpPortWrap');
+  if (wrap) wrap.style.display = (tr === 'macc') ? '' : 'none';
+}
+
 function openProfDetail(p) {
   editingProfId = p.id || '';
   document.getElementById('edId').value = p.id || '';
   document.getElementById('edName').value = p.name || '';
   document.getElementById('edServer').value = p.server || '';
-  document.getElementById('edExtraPorts').value = p.extra_ports || '';
-  document.getElementById('edSni').value = p.sni || 'www.asus.com, www.amd.com, www.yahoo.com, www.nvidia.com, www.samsung.com, www.logitech.com, www.sony.com, www.dell.com, www.hp.com, www.intel.com';
-  document.getElementById('edFp').value = p.fingerprint || 'firefox';
+  const tr = (p.transport === 'macc') ? 'macc' : 'tcp';
+  document.getElementById('edTransport').value = tr;
+  document.getElementById('edUdpPort').value = p.udp_port ? String(p.udp_port) : '';
+  syncUdpPortVisibility();
+  const firstSni = (p.sni || '').split(',')[0].trim() || 'www.asus.com';
+  document.getElementById('edSni').value = firstSni;
+  document.getElementById('edFp').value = (p.fingerprint === 'chrome') ? 'chrome' : 'firefox';
   document.getElementById('edSecret').value = p.secret || '';
   document.getElementById('edSecret').type = 'password';
   document.getElementById('btnToggleSecret').innerText = t('btn_show');
@@ -715,7 +735,8 @@ document.getElementById('btnDeploy').addEventListener('click', async function() 
     domain: document.getElementById('dpDomain').value.trim(),
     listen_port: parseInt(document.getElementById('dpListen').value, 10) || 0,
     fallback: document.getElementById('dpFallback').value.trim(),
-    out_ip_mode: (document.getElementById('dpOutIp') ? document.getElementById('dpOutIp').value : 'prefer4')
+    out_ip_mode: (document.getElementById('dpOutIp') ? document.getElementById('dpOutIp').value : 'prefer4'),
+    enable_udp: !!(document.getElementById('dpEnableUdp') && document.getElementById('dpEnableUdp').checked)
   };
   if (!payload.host || !payload.password) {
     showToast(t('toast_dp_fields'));
@@ -774,8 +795,10 @@ document.getElementById('quickProf').addEventListener('change', async function(e
   upd();
 });
 
+document.getElementById('edTransport')?.addEventListener('change', syncUdpPortVisibility);
+
 document.getElementById('btnNewProf').addEventListener('click', function() {
-  openProfDetail({id:'', name:t('ed_new'), server:'', extra_ports:'8443, 2053', sni:'www.asus.com, www.amd.com, www.yahoo.com, www.nvidia.com, www.samsung.com, www.logitech.com, www.sony.com, www.dell.com, www.hp.com, www.intel.com', fingerprint:'firefox', secret:'', pacing:true});
+  openProfDetail({id:'', name:t('ed_new'), server:'', extra_ports:'', sni:'www.asus.com', fingerprint:'firefox', secret:'', pacing:true, transport:'tcp', udp_port:0});
 });
 
 document.getElementById('btnProfBack').addEventListener('click', function() {
@@ -810,15 +833,19 @@ document.getElementById('btnDelProf').addEventListener('click', async function()
 });
 
 document.getElementById('btnSaveProf').addEventListener('click', async function() {
+  const tr = document.getElementById('edTransport').value || 'tcp';
+  const udpP = tr === 'macc' ? (parseInt(document.getElementById('edUdpPort').value, 10) || 0) : 0;
   const payload = {
     id: document.getElementById('edId').value,
     name: document.getElementById('edName').value,
     server: document.getElementById('edServer').value,
-    extra_ports: document.getElementById('edExtraPorts').value,
+    extra_ports: '',
     sni: document.getElementById('edSni').value,
     fingerprint: document.getElementById('edFp').value,
     secret: document.getElementById('edSecret').value,
-    pacing: document.getElementById('edPacing').checked
+    pacing: document.getElementById('edPacing').checked,
+    transport: tr,
+    udp_port: udpP
   };
   if (!payload.server.trim()) {
     showToast(t('toast_need_server'));
@@ -938,8 +965,8 @@ function renderProfiles(d) {
     body.className = 'srv-body';
     body.innerHTML = '<div class="srv-name"></div><div class="srv-sub"></div>';
     body.querySelector('.srv-name').innerText = p.name;
-    const epTag = p.extra_ports ? (' [+' + p.extra_ports + ']') : '';
-    body.querySelector('.srv-sub').innerText = p.server + epTag + ' · ' + (p.fingerprint || 'firefox');
+    const trTag = p.transport === 'macc' ? (' · MACC' + (p.udp_port ? (':' + p.udp_port) : '')) : ' · TCP Stealth';
+    body.querySelector('.srv-sub').innerText = p.server + trTag + ' · ' + (p.fingerprint || 'firefox');
 
     const arr = document.createElement('div');
     arr.className = 'srv-arrow';
@@ -1008,15 +1035,25 @@ function renderStateUI(d) {
   if (nfv && d.version) nfv.innerText = 'v' + d.version;
   document.getElementById('uacBar').classList.toggle('show', !isAndroid && d.mode === 'tun' && !d.is_admin);
 
+  const isMaccMode = d.active_transport === 'macc';
+  const modeLabel = isMaccMode ? 'MACC UDP' : 'TCP Stealth';
+  const topProto = document.getElementById('topProtoTag');
+  if (topProto) topProto.innerText = 'MASS ' + (d.protocol_version || '2.7') + ' · ' + modeLabel;
+  const navProto = document.getElementById('navProtoTag');
+  if (navProto) navProto.innerText = 'MASS ' + (d.protocol_version || '2.7') + ' ' + (isMaccMode ? 'MACC' : 'Stealth');
+
   const btn = document.getElementById('btnToggle');
   if (d.active) {
     btn.className = 'power-btn on';
     document.getElementById('powerTxt').innerText = t('btn_stop');
     document.getElementById('stTitle').innerText = d.mode === 'tun' ? t('st_on_tun') : t('st_on_socks');
-    const maccTag = d.macc_udp_active
-      ? ('UDP+FEC' + (d.macc_fec_recovered > 0 ? (' [' + d.macc_fec_recovered + ']') : ''))
-      : 'TCP Fallback';
-    document.getElementById('stMeta').innerText = 'MASS ' + d.protocol_version + ' · ' + maccTag + (d.active_cipher ? (' · ' + d.active_cipher) : '') + ' · LVES+ ' + (d.lves_plus ? t('on_short') : t('off_short'));
+    let trTag = 'TCP Stealth';
+    if (isMaccMode) {
+      trTag = d.macc_udp_active
+        ? ('MACC UDP' + (d.macc_fec_recovered > 0 ? (' [FEC ' + d.macc_fec_recovered + ']') : ''))
+        : 'MACC · TCP Fallback';
+    }
+    document.getElementById('stMeta').innerText = 'MASS ' + d.protocol_version + ' · ' + trTag + (d.active_cipher ? (' · ' + d.active_cipher) : '') + ' · LVES+ ' + (d.lves_plus ? t('on_short') : t('off_short'));
   } else {
     btn.className = 'power-btn';
     document.getElementById('powerTxt').innerText = t('btn_start');
@@ -1041,16 +1078,16 @@ function renderStateUI(d) {
 
   const ap = profiles.find(function(p){ return p.id === d.active_profile_id; }) || profiles[0];
   if (ap) {
-    const epList = (ap.extra_ports || '').split(',').map(function(x){ return x.trim(); }).filter(Boolean);
     const shownSrv = d.active_endpoint || ap.server;
-    document.getElementById('kvSrv').innerText = shownSrv + (epList.length > 0 ? (' (+' + epList.length + ' ' + t('port_suffix') + ')') : '');
+    const udpHint = (ap.transport === 'macc' && ap.udp_port > 0) ? (' · UDP :' + ap.udp_port) : '';
+    document.getElementById('kvSrv').innerText = shownSrv + udpHint;
 
     const mList = (ap.sni || '').split(',').map(function(x){ return x.trim(); }).filter(Boolean);
     const shownMirror = d.active_mirror || mList[0] || '—';
-    const extraCnt = mList.length > 1 ? (' (+' + (mList.length - 1) + ')') : '';
-    document.getElementById('kvSni').innerText = shownMirror + extraCnt + ' · ' + (ap.fingerprint || 'firefox');
+    document.getElementById('kvSni').innerText = shownMirror + ' · ' + (ap.fingerprint || 'firefox');
 
-    document.getElementById('kvVesus').innerText = (d.active_cipher ? (d.active_cipher + ' · X25519 PFS') : 'X25519 PFS · Auto AEAD') + (ap.pacing ? ' + Pacing' : '');
+    const trShort = ap.transport === 'macc' ? 'MACC UDP' : 'TCP Stealth';
+    document.getElementById('kvVesus').innerText = trShort + ' · ' + (d.active_cipher || 'X25519 PFS') + (ap.pacing ? ' + Pacing' : '');
   } else {
     document.getElementById('kvSrv').innerText = '—';
     document.getElementById('kvSni').innerText = '—';
@@ -1092,6 +1129,10 @@ async function upd() {
     }
 
     renderStateUI(d);
+    if (d.active && !autoUpdateChecked) {
+      autoUpdateChecked = true;
+      setTimeout(function() { checkUpdates(true); }, 2500);
+    }
 
     const sig = JSON.stringify(d.profiles || []) + d.active_profile_id;
     if (sig !== lastProfSig) {
@@ -1181,7 +1222,6 @@ function renderAppList() {
     if (!q) return true;
     return a.name.toLowerCase().includes(q) || a.package.toLowerCase().includes(q);
   });
-  // Stable order: initially selected apps stay on top, tapping never jumps rows
   filtered.sort(function(a, b) {
     const as = initialExcludedOrder.has(a.package) ? 0 : 1;
     const bs = initialExcludedOrder.has(b.package) ? 0 : 1;
@@ -1318,6 +1358,7 @@ let qrCamStream = null;
 let qrScanTimer = null;
 let qrScanBusy = false;
 let latestUpdateUrl = '';
+let autoUpdateChecked = false;
 
 function stopQrCamera() {
   if (qrScanTimer) {
@@ -1549,4 +1590,4 @@ document.getElementById('btnUpdBarClose')?.addEventListener('click', function() 
   document.getElementById('updBar')?.classList.remove('show');
 });
 
-setTimeout(function() { checkUpdates(true); }, 4000);
+// Auto update check runs once VPN tunnel becomes active (manual Check button works anytime).

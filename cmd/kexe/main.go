@@ -8,6 +8,7 @@ import (
 
 	webview "github.com/jchv/go-webview2"
 	"kexe-client/pkg/kexecore"
+	"kexe-client/pkg/tunengine"
 )
 
 func windowTitle() string {
@@ -19,6 +20,7 @@ func main() {
 		return
 	}
 	defer releaseSingleInstance()
+	tunengine.CleanupWindowsNRPT()
 
 	chdirToExeDir()
 	dataDir := resolveWindowsDataDir()

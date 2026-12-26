@@ -25,15 +25,12 @@ func ipv6UpperChecksum(src, dst []byte, nextHdr byte, payload []byte) uint16 {
 	return ^uint16(sum)
 }
 
-// buildIPv6Reject builds an immediate TCPv6 RST or ICMPv6 Unreachable reply
-// so dual-stack apps (Telegram, browsers) fall back to IPv4 in <1ms instead of timing out.
 func buildIPv6Reject(pkt []byte) []byte {
 	if len(pkt) < 40 || (pkt[0]>>4) != 6 {
 		return nil
 	}
 	src := pkt[8:24]
 	dst := pkt[24:40]
-	// Never reply to multicast or unspecified addresses.
 	if dst[0] == 0xff || src[0] == 0xff {
 		return nil
 	}
@@ -67,7 +64,7 @@ func buildIPv6Reject(pkt []byte) []byte {
 		copy(out[42:44], tcpIn[0:2])
 		if flags&0x10 != 0 {
 			copy(out[44:48], tcpIn[8:12])
-			out[53] = 0x04 // RST
+			out[53] = 0x04
 		} else {
 			ack := binary.BigEndian.Uint32(tcpIn[4:8])
 			if flags&0x02 != 0 {
@@ -77,15 +74,14 @@ func buildIPv6Reject(pkt []byte) []byte {
 				ack++
 			}
 			binary.BigEndian.PutUint32(out[48:52], ack)
-			out[53] = 0x14 // RST | ACK
+			out[53] = 0x14
 		}
-		out[52] = 0x50 // 20-byte TCP header
+		out[52] = 0x50
 		cs := ipv6UpperChecksum(out[8:24], out[24:40], 6, out[40:60])
 		binary.BigEndian.PutUint16(out[56:58], cs)
 		return out
 	}
 
-	// Never send ICMPv6 errors in response to ICMPv6 packets.
 	if nextHdr == 58 {
 		return nil
 	}
@@ -103,8 +99,8 @@ func buildIPv6Reject(pkt []byte) []byte {
 	copy(out[8:24], dst)
 	copy(out[24:40], src)
 
-	out[40] = 1 // Destination Unreachable
-	out[41] = 1 // Administratively Prohibited
+	out[40] = 1
+	out[41] = 1
 	copy(out[48:], pkt[:quoteLen])
 	cs := ipv6UpperChecksum(out[8:24], out[24:40], 58, out[40:])
 	binary.BigEndian.PutUint16(out[42:44], cs)

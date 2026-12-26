@@ -10,7 +10,7 @@ func makeFakeIPv4UDP(dstPort uint16) []byte {
 	pkt[0] = 0x45
 	binary.BigEndian.PutUint16(pkt[2:4], 36)
 	pkt[8] = 64
-	pkt[9] = 17 // UDP
+	pkt[9] = 17
 	copy(pkt[12:16], []byte{10, 88, 0, 2})
 	copy(pkt[16:20], []byte{142, 250, 185, 78})
 	binary.BigEndian.PutUint16(pkt[10:12], ipv4Checksum(pkt[:20]))
@@ -36,7 +36,6 @@ func TestBuildIPv4QUICReject(t *testing.T) {
 		t.Fatal("invalid ICMPv4 checksum")
 	}
 
-	// Non-443 UDP (e.g. DNS 53 or Discord 50000) must NOT be rejected.
 	if buildIPv4QUICReject(makeFakeIPv4UDP(53)) != nil {
 		t.Fatal("UDP:53 must not be QUIC-rejected")
 	}

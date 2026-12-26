@@ -89,7 +89,6 @@ func (e *ckFECEncoder) FlushStale(now time.Time) (gid uint32, actualK uint8, par
 	return gid, actualK, parityOut
 }
 
-// FlushTail returns a copy of a lone ungrouped TCP shard after 8ms of silence (0-RTT Tail-Loss Probe).
 func (e *ckFECEncoder) FlushTail(now time.Time) []byte {
 	if e.count != 1 || now.Sub(e.firstAt) < 8*time.Millisecond {
 		return nil
@@ -258,13 +257,62 @@ func decodeFeedback(b []byte) (maccFeedback, bool) {
 	return fb, true
 }
 
+type ckReplayWindow struct {
+	inited  bool
+	highest uint32
+	bits    [4]uint64
+}
+
+func (w *ckReplayWindow) CheckAndMark(seq uint32) bool {
+	if seq == 0 {
+		return false
+	}
+	if !w.inited {
+		w.inited = true
+		w.highest = seq
+		w.bits = [4]uint64{1, 0, 0, 0}
+		return true
+	}
+	if seq > w.highest {
+		shift := seq - w.highest
+		if shift >= 256 {
+			w.bits = [4]uint64{1, 0, 0, 0}
+		} else {
+			wordShift := shift / 64
+			bitShift := shift % 64
+			var next [4]uint64
+			for i := int(wordShift); i < 4; i++ {
+				src := i - int(wordShift)
+				next[i] |= w.bits[src] << bitShift
+				if bitShift != 0 && src > 0 {
+					next[i] |= w.bits[src-1] >> (64 - bitShift)
+				}
+			}
+			next[0] |= 1
+			w.bits = next
+		}
+		w.highest = seq
+		return true
+	}
+	age := w.highest - seq
+	if age >= 256 {
+		return false
+	}
+	word := age / 64
+	mask := uint64(1) << (age % 64)
+	if (w.bits[word] & mask) != 0 {
+		return false
+	}
+	w.bits[word] |= mask
+	return true
+}
+
 type missingSeqInfo struct {
 	firstSeen  time.Time
 	lastNacked time.Time
 	nackCount  int
 }
 
-// ckRxTracker separates wire-level loss/delivery tracking (wireSeq) from lossless TCP chunk tracking (relSeq).
 type ckRxTracker struct {
 	mu             sync.Mutex
 	wireInited     bool
@@ -275,6 +323,7 @@ type ckRxTracker struct {
 	missing        map[uint32]*missingSeqInfo
 	deliveredBytes uint32
 	lastFbAt       time.Time
+	lastPktAt      time.Time
 	winStart       time.Time
 	winRx          uint32
 	winGaps        uint32
@@ -291,7 +340,6 @@ func newCKRxTracker() *ckRxTracker {
 	}
 }
 
-// OnWireSeq records every raw UDP datagram (data + FEC + retransmits) for TYAZH rate & loss telemetry.
 func (t *ckRxTracker) OnWireSeq(wireSeq uint32, wireBytes int, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -300,8 +348,15 @@ func (t *ckRxTracker) OnWireSeq(wireSeq uint32, wireBytes int, now time.Time) bo
 		t.wireInited = true
 		t.highestWire = wireSeq
 		t.lastFbAt = now
+		t.lastPktAt = now
 		t.winStart = now
-	} else if wireSeq > t.highestWire {
+	} else {
+		if t.deliveredBytes == 0 && !t.lastPktAt.IsZero() && now.Sub(t.lastPktAt) > 60*time.Millisecond {
+			t.lastFbAt = now
+		}
+		t.lastPktAt = now
+	}
+	if wireSeq > t.highestWire {
 		gap := wireSeq - t.highestWire - 1
 		if gap > 0 && gap <= 4096 {
 			t.winGaps += gap
@@ -329,7 +384,6 @@ func (t *ckRxTracker) OnWireSeq(wireSeq uint32, wireBytes int, now time.Time) bo
 	return t.pktsSinceFb >= 28
 }
 
-// OnRelSeq marks a reliable TCP data chunk as received (via UDP, FEC, NACK retransmit, or TCP fallback).
 func (t *ckRxTracker) OnRelSeq(relSeq uint32, now time.Time) {
 	if relSeq == 0 {
 		return
@@ -360,8 +414,6 @@ func (t *ckRxTracker) OnRelSeq(relSeq uint32, now time.Time) {
 	}
 }
 
-// BuildFeedback snapshots TYAZH delivery metrics and reliable-only CumAck/NACKs.
-// Never fakes CumAck for unreceived reliable TCP chunks before server TCP fallback completes.
 func (t *ckRxTracker) BuildFeedback(now time.Time) (maccFeedback, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -375,7 +427,6 @@ func (t *ckRxTracker) BuildFeedback(now time.Time) (maccFeedback, bool) {
 	hasMiss := false
 
 	for s, info := range t.missing {
-		// Safety GC only after 5s (server always falls back to TCP after 420ms and clears relSeq via cmdDataOff).
 		if now.Sub(info.firstSeen) > 5*time.Second {
 			delete(t.missing, s)
 			continue

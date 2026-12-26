@@ -40,9 +40,10 @@ type App struct {
 	deployErr     string
 	deployDone    bool
 
-	apiToken string
-	logsMu   sync.Mutex
-	logs     []LogEntry
+	apiToken  string
+	bootToken string
+	logsMu    sync.Mutex
+	logs      []LogEntry
 
 	vpnActive     atomic.Bool
 	toggleMu      sync.Mutex

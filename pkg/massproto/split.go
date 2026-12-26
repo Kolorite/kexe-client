@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	randv2 "math/rand/v2"
 	"net"
 	"os"
 	"strings"
@@ -15,9 +16,7 @@ import (
 )
 
 const (
-	Version        = "2.5.0-MACC"
-	RoleUplink     = byte(0x01)
-	RoleDownlink   = byte(0x02)
+	Version        = "2.7.0-MACC"
 	RoleDuplex     = byte(0x03)
 	RoleAsymmetric = byte(0x04)
 
@@ -32,12 +31,12 @@ const (
 	cmdDataOff     = byte(0x09)
 	cmdFin         = byte(0x0A)
 
-	initialWindow     = 1536 * 1024
-	initialWindowAsym = 3 * 1024 * 1024
-	maxStreamReadBuf  = 2 * 1024 * 1024
-	maxStreamReadAsym = 3 * 1024 * 1024
-	windowAckStep     = 256 * 1024
-	maxChunkSize      = 16384
+	initialWindow     = 4 * 1024 * 1024
+	initialWindowAsym = 8 * 1024 * 1024
+	maxStreamReadBuf  = 6 * 1024 * 1024
+	maxStreamReadAsym = 10 * 1024 * 1024
+	windowAckStep     = 1024 * 1024
+	maxChunkSize      = 14000
 	maxStreamsPerSess = 384
 )
 
@@ -63,72 +62,10 @@ func ReadPairHeader(r io.Reader) (byte, [16]byte, error) {
 	}
 	var id [16]byte
 	copy(id[:], hdr[1:])
-	if hdr[0] != RoleUplink && hdr[0] != RoleDownlink && hdr[0] != RoleDuplex && hdr[0] != RoleAsymmetric {
+	if hdr[0] != RoleDuplex && hdr[0] != RoleAsymmetric {
 		return 0, id, errors.New("massproto: invalid pair role")
 	}
 	return hdr[0], id, nil
-}
-
-type pendingHalf struct {
-	role      byte
-	conn      io.ReadWriteCloser
-	createdAt time.Time
-}
-
-type PairMatcher struct {
-	mu      sync.Mutex
-	pending map[[16]byte]*pendingHalf
-}
-
-func NewPairMatcher() *PairMatcher {
-	pm := &PairMatcher{pending: make(map[[16]byte]*pendingHalf)}
-	go pm.gcLoop()
-	return pm
-}
-
-func (pm *PairMatcher) gcLoop() {
-	t := time.NewTicker(5 * time.Second)
-	for range t.C {
-		now := time.Now()
-		pm.mu.Lock()
-		for k, v := range pm.pending {
-			if now.Sub(v.createdAt) > 12*time.Second {
-				_ = v.conn.Close()
-				delete(pm.pending, k)
-			}
-		}
-		pm.mu.Unlock()
-	}
-}
-
-func (pm *PairMatcher) Submit(role byte, pairID [16]byte, conn io.ReadWriteCloser) (io.ReadWriteCloser, io.ReadWriteCloser, bool) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	other, exists := pm.pending[pairID]
-	if !exists {
-		if len(pm.pending) >= 2048 {
-			_ = conn.Close()
-			return nil, nil, false
-		}
-		pm.pending[pairID] = &pendingHalf{
-			role:      role,
-			conn:      conn,
-			createdAt: time.Now(),
-		}
-		return nil, nil, false
-	}
-
-	delete(pm.pending, pairID)
-	if other.role == role {
-		_ = other.conn.Close()
-		_ = conn.Close()
-		return nil, nil, false
-	}
-	if role == RoleUplink {
-		return conn, other.conn, true
-	}
-	return other.conn, conn, true
 }
 
 type SplitSession struct {
@@ -223,27 +160,6 @@ func NewDuplexSession(rw io.ReadWriteCloser, onOpen func(target string, stream n
 	nowUnix := time.Now().Unix()
 	s.lastTraffic.Store(nowUnix)
 	s.lastRx.Store(nowUnix)
-	go s.readLoop()
-	return s
-}
-
-func NewSplitSession(tx, rx io.ReadWriteCloser, onOpen func(target string, stream net.Conn)) *SplitSession {
-	s := &SplitSession{
-		tx:          tx,
-		rx:          rx,
-		duplex:      false,
-		streams:     make(map[uint32]*massStream),
-		pingWaiters: make(map[uint32]chan struct{}),
-		doneCh:      make(chan struct{}),
-		onOpen:      onOpen,
-	}
-	nowUnix := time.Now().Unix()
-	s.lastTraffic.Store(nowUnix)
-	s.lastRx.Store(nowUnix)
-	go func() {
-		_, _ = io.Copy(io.Discard, tx)
-		_ = s.Close()
-	}()
 	go s.readLoop()
 	return s
 }
@@ -483,6 +399,7 @@ func (s *SplitSession) dispatchMACCShard(shard []byte) {
 func (s *SplitSession) readLoop() {
 	defer s.Close()
 	var hdr [9]byte
+	readBuf := make([]byte, 65536)
 	for {
 		if _, err := io.ReadFull(s.rx, hdr[:]); err != nil {
 			return
@@ -495,7 +412,7 @@ func (s *SplitSession) readLoop() {
 		}
 		var payload []byte
 		if plen > 0 {
-			payload = make([]byte, plen)
+			payload = readBuf[:plen]
 			if _, err := io.ReadFull(s.rx, payload); err != nil {
 				return
 			}
@@ -555,7 +472,14 @@ func (s *SplitSession) readLoop() {
 				}
 			}
 		case cmdFin:
-			if len(payload) == 8 {
+			if len(payload) == 0 {
+				s.mu.Lock()
+				st := s.streams[sid]
+				s.mu.Unlock()
+				if st != nil {
+					st.pushHalfClose()
+				}
+			} else if len(payload) == 8 {
 				finOff := binary.BigEndian.Uint64(payload[0:8])
 				s.mu.Lock()
 				st := s.streams[sid]
@@ -580,7 +504,7 @@ func (s *SplitSession) readLoop() {
 			delete(s.streams, sid)
 			s.mu.Unlock()
 			if st != nil {
-				st.forceClose()
+				st.remoteClose()
 			}
 		case cmdPing:
 			go s.writeFrame(cmdPong, sid, nil)
@@ -633,8 +557,10 @@ type massStream struct {
 	finOff    uint64
 	finTimer  *time.Timer
 
-	wMu       sync.Mutex
-	s2cOffset uint64
+	wMu        sync.Mutex
+	s2cOffset  uint64
+	wClosed    bool
+	wCloseOnce sync.Once
 
 	winMu   sync.Mutex
 	winCond *sync.Cond
@@ -816,6 +742,15 @@ func (st *massStream) pushOrdered(off uint64, data []byte) {
 	}
 }
 
+func (st *massStream) pushHalfClose() {
+	st.rMu.Lock()
+	if !st.closed && !st.rEOF {
+		st.rEOF = true
+		st.rCond.Broadcast()
+	}
+	st.rMu.Unlock()
+}
+
 func (st *massStream) pushFin(finOff uint64) {
 	doneNow := false
 	st.rMu.Lock()
@@ -852,7 +787,38 @@ func (st *massStream) addWindow(delta int64) {
 	st.winMu.Unlock()
 }
 
+func (st *massStream) remoteClose() {
+	st.wMu.Lock()
+	st.wClosed = true
+	st.wMu.Unlock()
+
+	st.rMu.Lock()
+	st.closed = true
+	st.rEOF = true
+	st.ooo = nil
+	st.oooBytes = 0
+	st.oooMinOff = ^uint64(0)
+	if st.rTimer != nil {
+		st.rTimer.Stop()
+		st.rTimer = nil
+	}
+	if st.finTimer != nil {
+		st.finTimer.Stop()
+		st.finTimer = nil
+	}
+	st.rCond.Broadcast()
+	st.rMu.Unlock()
+
+	st.winMu.Lock()
+	st.winCond.Broadcast()
+	st.winMu.Unlock()
+}
+
 func (st *massStream) forceClose() {
+	st.wMu.Lock()
+	st.wClosed = true
+	st.wMu.Unlock()
+
 	st.rMu.Lock()
 	st.closed = true
 	st.rEOF = true
@@ -894,12 +860,12 @@ func (st *massStream) Read(p []byte) (int, error) {
 	st.rOff += n
 	if st.rOff == len(st.rbuf) {
 		st.rOff = 0
-		if cap(st.rbuf) > 65536 {
+		if cap(st.rbuf) > 256*1024 {
 			st.rbuf = nil
 		} else {
 			st.rbuf = st.rbuf[:0]
 		}
-	} else if st.rOff >= 65536 && st.rOff >= len(st.rbuf)/2 {
+	} else if st.rOff >= 128*1024 && st.rOff >= len(st.rbuf)/2 {
 		rem := copy(st.rbuf, st.rbuf[st.rOff:])
 		st.rbuf = st.rbuf[:rem]
 		st.rOff = 0
@@ -926,6 +892,13 @@ func (st *massStream) Write(p []byte) (int, error) {
 	if st.sess.asymmetric && st.sess.isServer {
 		return st.writeAsymmetricDownlink(p)
 	}
+
+	st.wMu.Lock()
+	if st.wClosed {
+		st.wMu.Unlock()
+		return 0, io.ErrClosedPipe
+	}
+	st.wMu.Unlock()
 
 	total := 0
 	for len(p) > 0 {
@@ -979,7 +952,7 @@ func (st *massStream) writeAsymmetricDownlink(p []byte) (int, error) {
 		udpLive := st.sess.maccSrv != nil && st.sess.maccSrv.IsUDPActive()
 		maxSz := maxChunkSize
 		if udpLive {
-			maxSz = maccMaxDataChunk
+			maxSz = 1060 + randv2.IntN(maccMaxDataChunk-1060+1)
 		}
 		chunk := p
 		if len(chunk) > maxSz {
@@ -1008,6 +981,10 @@ func (st *massStream) writeAsymmetricDownlink(p []byte) (int, error) {
 		st.winMu.Unlock()
 
 		st.wMu.Lock()
+		if st.wClosed {
+			st.wMu.Unlock()
+			return total, io.ErrClosedPipe
+		}
 		off := st.s2cOffset
 		st.s2cOffset += uint64(len(chunk))
 		st.wMu.Unlock()
@@ -1028,17 +1005,29 @@ func (st *massStream) writeAsymmetricDownlink(p []byte) (int, error) {
 	return total, nil
 }
 
-func (st *massStream) Close() error {
-	st.closeOnce.Do(func() {
+func (st *massStream) CloseWrite() error {
+	st.wCloseOnce.Do(func() {
+		st.wMu.Lock()
+		st.wClosed = true
+		finOff := st.s2cOffset
+		st.wMu.Unlock()
 		if st.sess.asymmetric && st.sess.isServer && !st.isDatagram {
-			st.wMu.Lock()
-			finOff := st.s2cOffset
-			st.wMu.Unlock()
-			st.forceClose()
-			st.sess.removeStream(st.id)
 			var fb [8]byte
 			binary.BigEndian.PutUint64(fb[:], finOff)
 			_ = st.sess.writeFrame(cmdFin, st.id, fb[:])
+			return
+		}
+		_ = st.sess.writeFrame(cmdFin, st.id, nil)
+	})
+	return nil
+}
+
+func (st *massStream) Close() error {
+	st.closeOnce.Do(func() {
+		if st.sess.asymmetric && st.sess.isServer && !st.isDatagram {
+			_ = st.CloseWrite()
+			st.forceClose()
+			st.sess.removeStream(st.id)
 			return
 		}
 		st.forceClose()

@@ -59,7 +59,6 @@ func StartFromFD(
 		mtu = 1500
 	}
 
-	// Non-blocking mode lets Go's netpoller manage the fd so Close() unblocks Read immediately.
 	_ = unix.SetNonblock(tunFD, true)
 	f := os.NewFile(uintptr(tunFD), "kexe-android-tun")
 	if f == nil {

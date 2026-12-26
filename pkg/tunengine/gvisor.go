@@ -137,7 +137,6 @@ func (g *gvisorCore) injectIPv4(pkt []byte) {
 	if len(pkt) < 20 || (pkt[0]>>4) != 4 {
 		return
 	}
-	// buffer.MakeWithData copies pkt internally; no redundant pre-copy needed.
 	pb := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(pkt),
 	})
@@ -217,11 +216,21 @@ func (g *gvisorCore) handleTCPFlow(client net.Conn, dstIP string, dstPort uint16
 	done := make(chan struct{}, 1)
 	go func() {
 		copyPooled(remote, client)
-		_ = remote.Close()
+		if cw, ok := remote.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+			_ = remote.SetReadDeadline(time.Now().Add(30 * time.Second))
+		} else {
+			_ = remote.Close()
+		}
 		done <- struct{}{}
 	}()
 	copyPooled(client, remote)
-	_ = client.Close()
+	if cw, ok := client.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		_ = client.SetReadDeadline(time.Now().Add(30 * time.Second))
+	} else {
+		_ = client.Close()
+	}
 	<-done
 }
 

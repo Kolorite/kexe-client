@@ -103,7 +103,6 @@ func setAutoStart(enable bool) error {
 	}
 	cmdLine := fmt.Sprintf(`"%s" --minimized`, exe)
 
-	// Prefer elevated Task Scheduler entry when running as Admin so TUN launches without UAC on logon.
 	if isRunningAsAdmin() {
 		if terr := runSchtasks("/Create", "/F", "/SC", "ONLOGON", "/RL", "HIGHEST", "/TN", schedTask, "/TR", cmdLine); terr == nil {
 			_ = deleteRegistryAutoStart()
@@ -113,7 +112,6 @@ func setAutoStart(enable bool) error {
 		}
 	}
 
-	// Fallback to HKCU Run key for non-admin sessions.
 	k, err := registry.OpenKey(registry.CURRENT_USER, runRegPath, registry.SET_VALUE)
 	if err != nil {
 		return err
@@ -151,7 +149,6 @@ func hasWebView2Runtime() bool {
 	return false
 }
 
-// ensureWebView2 alerts the user on legacy Windows 10 builds missing WebView2 Runtime.
 func ensureWebView2(tr func(ru, en string) string) bool {
 	if hasWebView2Runtime() {
 		return true

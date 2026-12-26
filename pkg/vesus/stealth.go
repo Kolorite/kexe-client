@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	Version       = "2.0.0-AEAD"
+	Version       = "2.7.0-AEAD"
 	frameTypeData = byte(0x01)
 	frameTypeJunk = byte(0x02)
 )
@@ -35,7 +35,6 @@ var bufPool = sync.Pool{
 	},
 }
 
-// HasHardwareAES reports whether the CPU supports hardware-accelerated AES-GCM.
 func HasHardwareAES() bool {
 	return (cpu.X86.HasAES && cpu.X86.HasPCLMULQDQ) ||
 		(cpu.ARM64.HasAES && cpu.ARM64.HasPMULL)
@@ -72,69 +71,23 @@ func fastRandInt(max int) int {
 }
 
 func pickHelloID(fingerprint string) utls.ClientHelloID {
-	switch strings.ToLower(strings.TrimSpace(fingerprint)) {
-	case "chrome":
+	if strings.EqualFold(strings.TrimSpace(fingerprint), "chrome") {
 		return utls.HelloChrome_Auto
-	case "random":
-		return utls.HelloRandomized
-	default:
-		return utls.HelloFirefox_Auto
 	}
+	return utls.HelloFirefox_Auto
 }
 
-// DialMESSTLS performs a legacy MASS 1.1 TLS mirror dial.
-func DialMESSTLS(dialer *net.Dialer, addr, sni, fingerprint, secret string) (net.Conn, []byte, error) {
+func dialMESSTLSv2Once(dialer *net.Dialer, addr, sni, fingerprint, secret string, helloSplit bool) (conn net.Conn, res *toshus.ClientHandshakeResult, tcpDialed bool, hsDone bool, err error) {
 	rawConn, err := dialer.Dial("tcp", addr)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, false, err
 	}
 	if tc, ok := rawConn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 		_ = tc.SetKeepAlive(true)
 		_ = tc.SetKeepAlivePeriod(45 * time.Second)
-	}
-	_ = rawConn.SetDeadline(time.Now().Add(5500 * time.Millisecond))
-
-	if sni == "" {
-		if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
-			sni = host
-		}
-	}
-
-	tap := toshus.NewRecordTapConn(rawConn)
-	uConn := utls.UClient(tap, &utls.Config{
-		ServerName:         sni,
-		InsecureSkipVerify: net.ParseIP(sni) != nil,
-	}, pickHelloID(fingerprint))
-
-	if err := uConn.Handshake(); err != nil {
-		_ = rawConn.Close()
-		return nil, nil, err
-	}
-
-	sr := tap.ServerRandom()
-	tap.EnablePassthrough()
-
-	sessionSeed, err := toshus.SendMESSAuthAndWaitACK(tap, secret, sr)
-	if err != nil {
-		_ = rawConn.Close()
-		return nil, nil, err
-	}
-
-	_ = rawConn.SetDeadline(time.Time{})
-	return tap, sessionSeed, nil
-}
-
-// DialMESSTLSv2 performs a MASS 2.0 TLS mirror dial with X25519 PFS and cipher negotiation.
-func DialMESSTLSv2(dialer *net.Dialer, addr, sni, fingerprint, secret string) (net.Conn, *toshus.ClientHandshakeResult, error) {
-	rawConn, err := dialer.Dial("tcp", addr)
-	if err != nil {
-		return nil, nil, err
-	}
-	if tc, ok := rawConn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-		_ = tc.SetKeepAlive(true)
-		_ = tc.SetKeepAlivePeriod(45 * time.Second)
+		_ = tc.SetReadBuffer(4 * 1024 * 1024)
+		_ = tc.SetWriteBuffer(4 * 1024 * 1024)
 	}
 	_ = rawConn.SetDeadline(time.Now().Add(6000 * time.Millisecond))
 
@@ -145,14 +98,22 @@ func DialMESSTLSv2(dialer *net.Dialer, addr, sni, fingerprint, secret string) (n
 	}
 
 	tap := toshus.NewRecordTapConn(rawConn)
+	if helloSplit {
+		tap.EnableHelloSplit()
+	}
 	uConn := utls.UClient(tap, &utls.Config{
 		ServerName:         sni,
 		InsecureSkipVerify: net.ParseIP(sni) != nil,
 	}, pickHelloID(fingerprint))
 
+	if err := uConn.BuildHandshakeState(); err == nil {
+		uConn.HandshakeState.Hello.SessionId = toshus.BuildAuthSessionID(secret)
+		_ = uConn.MarshalClientHello()
+	}
+
 	if err := uConn.Handshake(); err != nil {
 		_ = rawConn.Close()
-		return nil, nil, err
+		return nil, nil, true, false, err
 	}
 
 	sr := tap.ServerRandom()
@@ -163,14 +124,101 @@ func DialMESSTLSv2(dialer *net.Dialer, addr, sni, fingerprint, secret string) (n
 		caps |= toshus.CapAESGCM
 	}
 
-	res, err := toshus.SendMESS2AuthAndWaitACK(tap, secret, sr, caps)
+	res, err = toshus.SendMESS2AuthAndWaitACK(tap, secret, sr, caps)
 	if err != nil {
 		_ = rawConn.Close()
-		return nil, nil, err
+		return nil, nil, true, true, err
 	}
 
 	_ = rawConn.SetDeadline(time.Time{})
-	return tap, res, nil
+	return tap, res, true, true, nil
+}
+
+func DialMESSTLSv2(dialer *net.Dialer, addr, sni, fingerprint, secret string) (net.Conn, *toshus.ClientHandshakeResult, error) {
+	conn, res, tcpDialed, hsDone, err := dialMESSTLSv2Once(dialer, addr, sni, fingerprint, secret, false)
+	if err == nil {
+		return conn, res, nil
+	}
+	if tcpDialed && !hsDone {
+		conn2, res2, _, _, err2 := dialMESSTLSv2Once(dialer, addr, sni, fingerprint, secret, true)
+		if err2 == nil {
+			return conn2, res2, nil
+		}
+		return nil, nil, err2
+	}
+	return nil, nil, err
+}
+
+func dialMESSTLSv26Once(dialer *net.Dialer, addr, sni, fingerprint, secret string, role byte, pairID [16]byte, helloSplit bool) (conn net.Conn, res *toshus.ClientHandshakeResult, tcpDialed bool, hsDone bool, err error) {
+	rawConn, err := dialer.Dial("tcp", addr)
+	if err != nil {
+		return nil, nil, false, false, err
+	}
+	if tc, ok := rawConn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(45 * time.Second)
+		_ = tc.SetReadBuffer(4 * 1024 * 1024)
+		_ = tc.SetWriteBuffer(4 * 1024 * 1024)
+	}
+	_ = rawConn.SetDeadline(time.Now().Add(6000 * time.Millisecond))
+
+	if sni == "" {
+		if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			sni = host
+		}
+	}
+
+	tap := toshus.NewRecordTapConn(rawConn)
+	if helloSplit {
+		tap.EnableHelloSplit()
+	}
+	uConn := utls.UClient(tap, &utls.Config{
+		ServerName:         sni,
+		InsecureSkipVerify: net.ParseIP(sni) != nil,
+	}, pickHelloID(fingerprint))
+
+	if err := uConn.BuildHandshakeState(); err == nil {
+		uConn.HandshakeState.Hello.SessionId = toshus.BuildAuthSessionID(secret)
+		_ = uConn.MarshalClientHello()
+	}
+
+	if err := uConn.Handshake(); err != nil {
+		_ = rawConn.Close()
+		return nil, nil, true, false, err
+	}
+
+	sr := tap.ServerRandom()
+	tap.EnablePassthrough()
+
+	caps := toshus.CapDuplex
+	if HasHardwareAES() {
+		caps |= toshus.CapAESGCM
+	}
+
+	res, err = toshus.SendMESS26AuthAndWaitACK(tap, secret, sr, caps, role, pairID)
+	if err != nil {
+		_ = rawConn.Close()
+		return nil, nil, true, true, err
+	}
+
+	_ = rawConn.SetDeadline(time.Time{})
+	return tap, res, true, true, nil
+}
+
+func DialMESSTLSv26(dialer *net.Dialer, addr, sni, fingerprint, secret string, role byte, pairID [16]byte) (net.Conn, *toshus.ClientHandshakeResult, error) {
+	conn, res, tcpDialed, hsDone, err := dialMESSTLSv26Once(dialer, addr, sni, fingerprint, secret, role, pairID, false)
+	if err == nil {
+		return conn, res, nil
+	}
+	if tcpDialed && !hsDone {
+		conn2, res2, _, _, err2 := dialMESSTLSv26Once(dialer, addr, sni, fingerprint, secret, role, pairID, true)
+		if err2 == nil {
+			return conn2, res2, nil
+		}
+		return nil, nil, err2
+	}
+	return nil, nil, err
 }
 
 type StealthConn struct {
@@ -207,29 +255,17 @@ func makeAEAD(cipherID byte, key [32]byte) (cipher.AEAD, error) {
 	return chacha20poly1305.New(key[:])
 }
 
-// NewStealthConn creates a legacy MASS 1.1 StealthConn (ChaCha20-Poly1305, explicit nonce).
-func NewStealthConn(conn net.Conn, secret string, sessionSeed []byte, isServer bool) (*StealthConn, error) {
-	return NewStealthConnV2(conn, secret, sessionSeed, toshus.ProtoV1, toshus.CipherChaCha20Poly1305, isServer)
-}
-
-// NewStealthConnV2 creates a MASS 2.0 (or legacy v1.1) encrypted stream wrapper.
 func NewStealthConnV2(conn net.Conn, secret string, sessionSeed []byte, protoVer, cipherID byte, isServer bool) (*StealthConn, error) {
-	var c2sKey, s2cKey [32]byte
-	var c2sIV, s2cIV [12]byte
-
-	if protoVer == toshus.ProtoV2 {
-		c2sKey = deriveKey(secret, sessionSeed, "VESUS-C2S-KEY-v2.0")
-		s2cKey = deriveKey(secret, sessionSeed, "VESUS-S2C-KEY-v2.0")
-		iv1 := deriveKey(secret, sessionSeed, "VESUS-C2S-IV-v2.0")
-		iv2 := deriveKey(secret, sessionSeed, "VESUS-S2C-IV-v2.0")
-		copy(c2sIV[:], iv1[:12])
-		copy(s2cIV[:], iv2[:12])
-	} else {
-		protoVer = toshus.ProtoV1
-		cipherID = toshus.CipherChaCha20Poly1305
-		c2sKey = deriveKey(secret, sessionSeed, "VESUS-C2S-AEAD-v1.0.3")
-		s2cKey = deriveKey(secret, sessionSeed, "VESUS-S2C-AEAD-v1.0.3")
+	if protoVer < toshus.ProtoV2 {
+		protoVer = toshus.ProtoV26
 	}
+	c2sKey := deriveKey(secret, sessionSeed, "VESUS-C2S-KEY-v2.0")
+	s2cKey := deriveKey(secret, sessionSeed, "VESUS-S2C-KEY-v2.0")
+	iv1 := deriveKey(secret, sessionSeed, "VESUS-C2S-IV-v2.0")
+	iv2 := deriveKey(secret, sessionSeed, "VESUS-S2C-IV-v2.0")
+	var c2sIV, s2cIV [12]byte
+	copy(c2sIV[:], iv1[:12])
+	copy(s2cIV[:], iv2[:12])
 
 	c2sAEAD, err := makeAEAD(cipherID, c2sKey)
 	if err != nil {
@@ -309,32 +345,15 @@ func (s *StealthConn) writeTLSRecordLocked(fType byte, chunk []byte, padLen int)
 	hdr[2] = 0x03
 
 	var aad [13]byte
-	var frame []byte
+	nonce := makeCounterNonce(s.wIV, s.wSeq)
+	recLen := plainLen + s.wAEAD.Overhead()
+	binary.BigEndian.PutUint16(hdr[3:5], uint16(recLen))
+	copy(aad[0:5], hdr[:])
+	binary.BigEndian.PutUint64(aad[5:13], s.wSeq)
 
-	if s.protoVer == toshus.ProtoV2 {
-		// Implicit TLS 1.3-style counter nonce: 0 crypto/rand calls, -12B overhead per record.
-		nonce := makeCounterNonce(s.wIV, s.wSeq)
-		recLen := plainLen + s.wAEAD.Overhead()
-		binary.BigEndian.PutUint16(hdr[3:5], uint16(recLen))
-		copy(aad[0:5], hdr[:])
-		binary.BigEndian.PutUint64(aad[5:13], s.wSeq)
-
-		frame = (*framePtr)[:5]
-		copy(frame, hdr[:])
-		frame = s.wAEAD.Seal(frame, nonce[:], plain, aad[:])
-	} else {
-		var nonce [12]byte
-		_, _ = rand.Read(nonce[:])
-		recLen := len(nonce) + plainLen + s.wAEAD.Overhead()
-		binary.BigEndian.PutUint16(hdr[3:5], uint16(recLen))
-		copy(aad[0:5], hdr[:])
-		binary.BigEndian.PutUint64(aad[5:13], s.wSeq)
-
-		frame = (*framePtr)[:5+len(nonce)]
-		copy(frame[0:5], hdr[:])
-		copy(frame[5:5+len(nonce)], nonce[:])
-		frame = s.wAEAD.Seal(frame, nonce[:], plain, aad[:])
-	}
+	frame := (*framePtr)[:5]
+	copy(frame, hdr[:])
+	frame = s.wAEAD.Seal(frame, nonce[:], plain, aad[:])
 	s.wSeq++
 
 	n, err := s.raw.Write(frame)
@@ -352,20 +371,12 @@ func (s *StealthConn) StartMutualCover() {
 				select {
 				case <-s.stopCh:
 					return
-				case <-time.After(30 * time.Second):
+				case <-time.After(60 * time.Second):
 					continue
 				}
 			}
 
-			var wait time.Duration
-			if s.protoVer == toshus.ProtoV2 {
-				// Sparse, high-jitter keepalive cover in duplex mode (no 2-6s metronome signature).
-				wait = time.Duration(18000+fastRandInt(28000)) * time.Millisecond
-			} else if idleSec <= 15 {
-				wait = time.Duration(3000+fastRandInt(5000)) * time.Millisecond
-			} else {
-				wait = time.Duration(18+fastRandInt(22)) * time.Second
-			}
+			wait := time.Duration(18000+fastRandInt(28000)) * time.Millisecond
 
 			select {
 			case <-s.stopCh:
@@ -389,11 +400,13 @@ func (s *StealthConn) StartMutualCover() {
 }
 
 func looksLikeInnerTLSHandshake(b []byte) bool {
-	// Checks raw TLS handshake or massproto cmdData(9B header) + TLS handshake.
-	if len(b) >= 5 && b[0] == 0x16 && b[1] == 0x03 {
+	if len(b) >= 5 && (b[0] == 0x16 || b[0] == 0x14) && b[1] == 0x03 {
 		return true
 	}
-	if len(b) >= 14 && b[0] == 0x02 && b[9] == 0x16 && b[10] == 0x03 {
+	if len(b) >= 14 && b[0] == 0x02 && (b[9] == 0x16 || b[9] == 0x14) && b[10] == 0x03 {
+		return true
+	}
+	if len(b) >= 26 && b[0] == 0x09 && (b[21] == 0x16 || b[21] == 0x14) && b[22] == 0x03 {
 		return true
 	}
 	return false
@@ -408,7 +421,6 @@ func (s *StealthConn) Write(p []byte) (int, error) {
 		if s.txBytes.Load() < 24576 {
 			maxChunk = 1200 + fastRandInt(3200)
 		} else {
-			// Strictly keep TLS record ciphertext <= 16401B (RFC 8446 compliant).
 			maxChunk = 14336 + fastRandInt(1660)
 		}
 
@@ -419,21 +431,70 @@ func (s *StealthConn) Write(p []byte) (int, error) {
 		p = p[len(chunk):]
 
 		fc := s.frameCount.Add(1)
+		isInnerTLS := looksLikeInnerTLSHandshake(chunk)
+
+		if s.protoVer >= toshus.ProtoV2 && (isInnerTLS || fc <= 8) && len(chunk) >= 96 && len(chunk) <= 4096 {
+			parts := 2
+			if len(chunk) >= 320 && fastRandInt(2) == 1 {
+				parts = 3
+			}
+			rem := chunk
+			for partIdx := 0; partIdx < parts && len(rem) > 0; partIdx++ {
+				sub := rem
+				if partIdx < parts-1 && len(rem) > 48 {
+					cut := 24 + fastRandInt(len(rem)-40)
+					sub = rem[:cut]
+				}
+				rem = rem[len(sub):]
+
+				subPad := 64 + fastRandInt(216)
+				maxSubPad := 16400 - (3 + len(sub) + s.wAEAD.Overhead())
+				if maxSubPad < 0 {
+					maxSubPad = 0
+				}
+				if subPad > maxSubPad {
+					subPad = maxSubPad
+				}
+
+				if doPace && fc <= 4 && partIdx > 0 {
+					time.Sleep(time.Duration(1+fastRandInt(3)) * time.Millisecond)
+				}
+
+				s.wMu.Lock()
+				s.lastActive.Store(time.Now().Unix())
+				err := s.writeTLSRecordLocked(frameTypeData, sub, subPad)
+				if err == nil && isInnerTLS && partIdx == 0 && fastRandInt(3) == 0 {
+					var junk [128]byte
+					err = s.writeTLSRecordLocked(frameTypeJunk, junk[:32+fastRandInt(96)], 16+fastRandInt(64))
+				}
+				s.wMu.Unlock()
+				if err != nil {
+					return total, err
+				}
+				total += len(sub)
+			}
+			continue
+		}
 
 		var padLen int
 		switch {
-		case fc <= 8 || looksLikeInnerTLSHandshake(chunk):
-			// Vision-like anti-TLS-in-TLS record size masking.
-			padLen = 64 + fastRandInt(256)
+		case fc <= 16 || isInnerTLS:
+			padLen = 96 + fastRandInt(320)
 		case len(chunk) < 256:
-			padLen = 16 + fastRandInt(96)
+			padLen = 32 + fastRandInt(160)
 		case len(chunk) < 4096:
-			padLen = fastRandInt(64)
+			padLen = fastRandInt(72)
 		default:
 			padLen = fastRandInt(24)
 		}
+		maxPad := 16400 - (3 + len(chunk) + s.wAEAD.Overhead())
+		if maxPad < 0 {
+			maxPad = 0
+		}
+		if padLen > maxPad {
+			padLen = maxPad
+		}
 
-		// Gentle pacing only on the very first 4 frames, never stalling bulk traffic.
 		if doPace && fc <= 4 {
 			time.Sleep(time.Duration(1+fastRandInt(4)) * time.Millisecond)
 		}
@@ -472,9 +533,6 @@ func (s *StealthConn) Read(p []byte) (int, error) {
 	defer bufPool.Put(bodyPtr)
 
 	minRecLen := s.rAEAD.Overhead()
-	if s.protoVer != toshus.ProtoV2 {
-		minRecLen += s.rAEAD.NonceSize()
-	}
 
 	for {
 		var hdr [5]byte
@@ -499,17 +557,8 @@ func (s *StealthConn) Read(p []byte) (int, error) {
 		copy(aad[0:5], hdr[:])
 		binary.BigEndian.PutUint64(aad[5:13], s.rSeq)
 
-		var plain []byte
-		var err error
-		if s.protoVer == toshus.ProtoV2 {
-			nonce := makeCounterNonce(s.rIV, s.rSeq)
-			plain, err = s.rAEAD.Open(body[:0], nonce[:], body, aad[:])
-		} else {
-			ns := s.rAEAD.NonceSize()
-			nonce := body[:ns]
-			ciphertext := body[ns:]
-			plain, err = s.rAEAD.Open(ciphertext[:0], nonce, ciphertext, aad[:])
-		}
+		nonce := makeCounterNonce(s.rIV, s.rSeq)
+		plain, err := s.rAEAD.Open(body[:0], nonce[:], body, aad[:])
 		if err != nil {
 			return 0, err
 		}

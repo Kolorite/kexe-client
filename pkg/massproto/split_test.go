@@ -10,7 +10,7 @@ import (
 )
 
 func TestPairHeaderRoundTrip(t *testing.T) {
-	for _, role := range []byte{RoleUplink, RoleDownlink, RoleDuplex} {
+	for _, role := range []byte{RoleDuplex, RoleAsymmetric} {
 		var id [16]byte
 		_, _ = rand.Read(id[:])
 
@@ -25,27 +25,6 @@ func TestPairHeaderRoundTrip(t *testing.T) {
 		if gotRole != role || gotID != id {
 			t.Fatalf("header mismatch: role=%d id=%x", gotRole, gotID)
 		}
-	}
-}
-
-func TestPairMatcher(t *testing.T) {
-	m := NewPairMatcher()
-	var id [16]byte
-	_, _ = rand.Read(id[:])
-
-	a1, a2 := net.Pipe()
-	b1, b2 := net.Pipe()
-	defer a1.Close()
-	defer a2.Close()
-	defer b1.Close()
-	defer b2.Close()
-
-	if _, _, ready := m.Submit(RoleUplink, id, a1); ready {
-		t.Fatal("pair should not be ready after uplink only")
-	}
-	up, down, ready := m.Submit(RoleDownlink, id, b1)
-	if !ready || up != a1 || down != b1 {
-		t.Fatal("pair matcher returned wrong channels")
 	}
 }
 
@@ -75,8 +54,7 @@ func TestDuplexSessionPingAndLargeStream(t *testing.T) {
 	}
 	defer st.Close()
 
-	// Exceeds windowAckStep (256KB) to verify flow control + buffer release.
-	payload := make([]byte, 512*1024)
+	payload := make([]byte, 1536*1024)
 	_, _ = rand.Read(payload)
 
 	writeErr := make(chan error, 1)
@@ -94,53 +72,6 @@ func TestDuplexSessionPingAndLargeStream(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("duplex stream echo payload mismatch")
-	}
-}
-
-func TestSplitSessionLegacyCompat(t *testing.T) {
-	cUp, sUp := net.Pipe()
-	cDown, sDown := net.Pipe()
-	defer cUp.Close()
-	defer sUp.Close()
-	defer cDown.Close()
-	defer sDown.Close()
-
-	srvSess := NewSplitSession(sDown, sUp, func(target string, stream net.Conn) {
-		defer stream.Close()
-		_, _ = io.Copy(stream, stream)
-	})
-	cliSess := NewSplitSession(cUp, cDown, nil)
-	defer srvSess.Close()
-	defer cliSess.Close()
-
-	if _, err := cliSess.Ping(2 * time.Second); err != nil {
-		t.Fatalf("ping failed: %v", err)
-	}
-
-	st, err := cliSess.Open("echo.local:443")
-	if err != nil {
-		t.Fatalf("open stream: %v", err)
-	}
-	defer st.Close()
-
-	payload := make([]byte, 64*1024)
-	_, _ = rand.Read(payload)
-
-	writeErr := make(chan error, 1)
-	go func() {
-		_, werr := st.Write(payload)
-		writeErr <- werr
-	}()
-
-	got := make([]byte, len(payload))
-	if _, err := io.ReadFull(st, got); err != nil {
-		t.Fatalf("read echo: %v", err)
-	}
-	if err := <-writeErr; err != nil {
-		t.Fatalf("write echo: %v", err)
-	}
-	if !bytes.Equal(got, payload) {
-		t.Fatal("stream echo payload mismatch")
 	}
 }
 
@@ -163,5 +94,50 @@ func TestStreamReadBufOverflowClosesStream(t *testing.T) {
 	st.rMu.Unlock()
 	if !closed || !bufNil {
 		t.Fatal("expected stream to force-close and release rbuf on overflow")
+	}
+}
+
+func TestDuplexStreamHalfClose(t *testing.T) {
+	c, s := net.Pipe()
+	defer c.Close()
+	defer s.Close()
+
+	srvSess := NewDuplexSession(s, func(target string, stream net.Conn) {
+		defer stream.Close()
+		req, err := io.ReadAll(stream)
+		if err != nil {
+			return
+		}
+		_, _ = stream.Write(append([]byte("REPLY:"), req...))
+		if cw, ok := stream.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	})
+	cliSess := NewDuplexSession(c, nil)
+	defer srvSess.Close()
+	defer cliSess.Close()
+
+	st, err := cliSess.Open("halfclose.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if _, err := st.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	cw, ok := st.(interface{ CloseWrite() error })
+	if !ok {
+		t.Fatal("massStream must implement CloseWrite()")
+	}
+	if err := cw.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(st)
+	if err != nil {
+		t.Fatalf("read after CloseWrite failed: %v", err)
+	}
+	if string(got) != "REPLY:ping" {
+		t.Fatalf("unexpected half-close reply: %q", string(got))
 	}
 }

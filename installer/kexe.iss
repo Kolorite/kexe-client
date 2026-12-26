@@ -1,5 +1,5 @@
 #define MyAppName "KEXE"
-#define MyAppVersion "1.4.0"
+#define MyAppVersion "1.5.0"
 #define MyAppPublisher "MASS Project"
 #define MyAppExeName "K.exe"
 
@@ -7,7 +7,7 @@
 AppId={{B7E4A9D2-5C31-4F8A-9E12-6D8C1F4A2B90}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
-AppVerName={#MyAppName} {#MyAppVersion} (MASS 2.5)
+AppVerName={#MyAppName} {#MyAppVersion} (MASS 2.7)
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}

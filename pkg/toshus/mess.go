@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	Version = "2.0.0-MESS"
+	Version = "2.7.0-MESS"
 
-	ProtoV1 = byte(1)
-	ProtoV2 = byte(2)
+	ProtoV2  = byte(2)
+	ProtoV26 = byte(3)
 
 	CipherChaCha20Poly1305 = byte(0x01)
 	CipherAES128GCM        = byte(0x02)
@@ -32,8 +32,8 @@ const (
 	CapAESGCM = byte(1 << 0)
 	CapDuplex = byte(1 << 1)
 
-	maxUnauthProxyBytes = 128 * 1024
-	maxUnauthDuration   = 15 * time.Second
+	maxUnauthProxyBytes = 4 * 1024 * 1024
+	maxUnauthDuration   = 45 * time.Second
 )
 
 func CipherName(id byte) string {
@@ -47,6 +47,7 @@ type ClientHandshakeResult struct {
 	SessionSeed []byte
 	ProtoVer    byte
 	Cipher      byte
+	RTT         time.Duration
 }
 
 type ServerHandshakeResult struct {
@@ -54,6 +55,9 @@ type ServerHandshakeResult struct {
 	Mirror      string
 	ProtoVer    byte
 	Cipher      byte
+	Role        byte
+	PairID      [16]byte
+	HasMeta     bool
 	OK          bool
 }
 
@@ -74,48 +78,6 @@ func randInt(max int) int {
 	}
 	return int(n.Int64())
 }
-
-// --- Legacy v1.x HMAC helpers ---
-
-func computeAuthTag(secret string, serverRandom []byte) []byte {
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("MASS-MESS-TAG-v1.0::"))
-	m.Write(serverRandom)
-	return m.Sum(nil)[:8]
-}
-
-func computeAuthMAC(secret string, serverRandom, authNonce []byte) []byte {
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("MASS-MESS-MAC-v1.0::"))
-	m.Write(serverRandom)
-	m.Write(authNonce)
-	return m.Sum(nil)
-}
-
-func computeAckTag(secret string, serverRandom []byte) []byte {
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("MASS-MESS-ACKTAG-v1.0::"))
-	m.Write(serverRandom)
-	return m.Sum(nil)[:8]
-}
-
-func computeAckMAC(secret string, serverRandom, authNonce []byte) []byte {
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("MASS-MESS-ACKMAC-v1.0::"))
-	m.Write(serverRandom)
-	m.Write(authNonce)
-	return m.Sum(nil)
-}
-
-func deriveSessionSeed(serverRandom, authNonce []byte) []byte {
-	h := sha256.New()
-	h.Write([]byte("MASS-MESS-SEED-v1.0::"))
-	h.Write(serverRandom)
-	h.Write(authNonce)
-	return h.Sum(nil)
-}
-
-// --- MASS 2.0 (X25519 PFS + cipher negotiation) helpers ---
 
 func computeAuthTagV2(secret string, serverRandom []byte) []byte {
 	m := hmac.New(sha256.New, []byte(secret))
@@ -164,6 +126,71 @@ func deriveSessionSeedV2(shared, serverRandom, authNonce, cliPub, srvPub []byte,
 	return h.Sum(nil)
 }
 
+func computeAuthTagV26(secret string, serverRandom []byte) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-MESS-TAG-v2.6::"))
+	m.Write(serverRandom)
+	return m.Sum(nil)[:8]
+}
+
+func computeMetaMaskV26(secret string, serverRandom, authNonce []byte) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-MESS-META-v2.6::"))
+	m.Write(serverRandom)
+	m.Write(authNonce)
+	return m.Sum(nil)[:18]
+}
+
+func computeAuthMACV26(secret string, serverRandom, authNonce, cliPub, encMeta []byte) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-MESS-MAC-v2.6::"))
+	m.Write(serverRandom)
+	m.Write(authNonce)
+	m.Write(cliPub)
+	m.Write(encMeta)
+	return m.Sum(nil)
+}
+
+func computeAckTagV26(secret string, serverRandom []byte) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-MESS-ACKTAG-v2.6::"))
+	m.Write(serverRandom)
+	return m.Sum(nil)[:8]
+}
+
+func computeAckMaskV26(secret string, serverRandom, authNonce, srvPub []byte) byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-MESS-ACKMETA-v2.6::"))
+	m.Write(serverRandom)
+	m.Write(authNonce)
+	m.Write(srvPub)
+	return m.Sum(nil)[0]
+}
+
+func computeAckMACV26(secret string, serverRandom, authNonce, cliPub, srvPub []byte, encCipher byte) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-MESS-ACKMAC-v2.6::"))
+	m.Write(serverRandom)
+	m.Write(authNonce)
+	m.Write(cliPub)
+	m.Write(srvPub)
+	m.Write([]byte{encCipher})
+	return m.Sum(nil)
+}
+
+func deriveSessionSeedV26(shared, serverRandom, authNonce, cliPub, srvPub []byte, cipherID, role byte, pairID [16]byte) []byte {
+	h := sha256.New()
+	h.Write([]byte("MASS-MESS-SEED-v2.6::"))
+	h.Write(shared)
+	h.Write(serverRandom)
+	h.Write(authNonce)
+	h.Write(cliPub)
+	h.Write(srvPub)
+	h.Write([]byte{cipherID, role})
+	h.Write(pairID[:])
+	return h.Sum(nil)
+}
+
 func ReadTLSRecord(r io.Reader) (recType byte, payload []byte, raw []byte, isTLS bool, err error) {
 	var hdr [5]byte
 	n, err := io.ReadFull(r, hdr[:])
@@ -199,28 +226,28 @@ func ExtractServerRandom(recType byte, payload []byte) ([]byte, bool) {
 	return append([]byte(nil), rnd...), true
 }
 
-func ExtractClientHelloSNI(data []byte) string {
+func findClientHelloSNIRange(data []byte) (int, int, bool) {
 	if len(data) < 44 || data[0] != 0x16 || data[5] != 0x01 {
-		return ""
+		return 0, 0, false
 	}
 	pos := 43
 	if pos >= len(data) {
-		return ""
+		return 0, 0, false
 	}
 	sessIDLen := int(data[pos])
 	pos += 1 + sessIDLen
 	if pos+2 > len(data) {
-		return ""
+		return 0, 0, false
 	}
 	cipherLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
 	pos += 2 + cipherLen
 	if pos+1 > len(data) {
-		return ""
+		return 0, 0, false
 	}
 	compLen := int(data[pos])
 	pos += 1 + compLen
 	if pos+2 > len(data) {
-		return ""
+		return 0, 0, false
 	}
 	extTotalLen := int(binary.BigEndian.Uint16(data[pos : pos+2]))
 	pos += 2
@@ -249,18 +276,52 @@ func ExtractClientHelloSNI(data []byte) string {
 				if p+nameLen > listEnd {
 					break
 				}
-				if nameType == 0 {
-					host := string(bytes.ToLower(data[p : p+nameLen]))
-					if net.ParseIP(host) == nil {
-						return host
-					}
+				if nameType == 0 && nameLen > 0 {
+					return p, p + nameLen, true
 				}
 				p += nameLen
 			}
 		}
 		pos += extLen
 	}
-	return ""
+	return 0, 0, false
+}
+
+func BuildAuthSessionID(secret string) []byte {
+	sid := make([]byte, 32)
+	_, _ = rand.Read(sid[:24])
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-SID-v2.7::"))
+	m.Write(sid[:24])
+	copy(sid[24:32], m.Sum(nil)[:8])
+	return sid
+}
+
+func VerifyClientHelloSessionID(data []byte, secret string) bool {
+	if len(data) < 76 || data[0] != 0x16 || data[5] != 0x01 {
+		return false
+	}
+	if data[43] != 32 {
+		return false
+	}
+	sid := data[44:76]
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("MASS-SID-v2.7::"))
+	m.Write(sid[:24])
+	exp := m.Sum(nil)[:8]
+	return subtle.ConstantTimeCompare(sid[24:32], exp) == 1
+}
+
+func ExtractClientHelloSNI(data []byte) string {
+	start, end, ok := findClientHelloSNIRange(data)
+	if !ok {
+		return ""
+	}
+	host := string(bytes.ToLower(data[start:end]))
+	if net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
 }
 
 func BuildMirrorMap(defaultFallback string, mirrors []string) map[string]string {
@@ -321,18 +382,40 @@ func (t *RecordTapConn) Write(p []byte) (int, error) {
 		return t.Conn.Write(p)
 	}
 
-	// Single gentle split inside extensions (avoids 1-4B TLS header micro-fragmentation signature).
-	split := 48 + randInt(32)
-	if split >= len(p)-16 {
+	var cuts []int
+	if sniStart, sniEnd, ok := findClientHelloSNIRange(p); ok && sniEnd-sniStart >= 6 {
+		sniLen := sniEnd - sniStart
+		c1 := sniStart + 1 + randInt(sniLen/2)
+		c2 := c1 + 1 + randInt(sniEnd-c1-1)
+		if c1 >= 24 && c2 > c1 && c2 < len(p)-16 {
+			cuts = append(cuts, c1, c2)
+		}
+		if sniEnd+24 < len(p)-16 {
+			c3 := sniEnd + 8 + randInt(len(p)-sniEnd-24)
+			if c3 > c2 && c3 < len(p)-8 {
+				cuts = append(cuts, c3)
+			}
+		}
+	} else if len(p) > 96 {
+		cuts = append(cuts, len(p)/3, (2*len(p))/3)
+	}
+	if len(cuts) == 0 {
 		return t.Conn.Write(p)
 	}
-	n1, err := t.Conn.Write(p[:split])
-	if err != nil {
-		return n1, err
+
+	written := 0
+	prev := 0
+	for _, c := range cuts {
+		n, err := t.Conn.Write(p[prev:c])
+		written += n
+		if err != nil {
+			return written, err
+		}
+		prev = c
+		time.Sleep(time.Duration(2+randInt(5)) * time.Millisecond)
 	}
-	time.Sleep(time.Duration(3+randInt(8)) * time.Millisecond)
-	n2, err := t.Conn.Write(p[split:])
-	return n1 + n2, err
+	nLast, err := t.Conn.Write(p[prev:])
+	return written + nLast, err
 }
 
 func (t *RecordTapConn) Read(p []byte) (int, error) {
@@ -397,64 +480,6 @@ func (t *RecordTapConn) ServerRandom() []byte {
 	return append([]byte(nil), t.serverRandom...)
 }
 
-// SendMESSAuthAndWaitACK performs legacy MASS 1.1 client authentication.
-func SendMESSAuthAndWaitACK(conn net.Conn, secret string, serverRandom []byte) ([]byte, error) {
-	if len(serverRandom) != 32 {
-		return nil, errors.New("MESS: missing ServerRandom from mirror")
-	}
-
-	authNonce := make([]byte, 16)
-	if _, err := rand.Read(authNonce); err != nil {
-		return nil, err
-	}
-	padLen := randInt(240) + 32
-
-	tag := computeAuthTag(secret, serverRandom)
-	mac := computeAuthMAC(secret, serverRandom, authNonce)
-
-	payloadLen := 8 + 16 + 32 + padLen
-	rec := make([]byte, 5+payloadLen)
-	rec[0] = 0x17
-	rec[1] = 0x03
-	rec[2] = 0x03
-	binary.BigEndian.PutUint16(rec[3:5], uint16(payloadLen))
-	copy(rec[5:13], tag)
-	copy(rec[13:29], authNonce)
-	copy(rec[29:61], mac)
-	_, _ = rand.Read(rec[61:])
-
-	if _, err := conn.Write(rec); err != nil {
-		return nil, err
-	}
-
-	expAckTag := computeAckTag(secret, serverRandom)
-	expAckMAC := computeAckMAC(secret, serverRandom, authNonce)
-
-	_ = conn.SetReadDeadline(time.Now().Add(4500 * time.Millisecond))
-	defer conn.SetReadDeadline(time.Time{})
-
-	for i := 0; i < 16; i++ {
-		recType, payload, _, isTLS, err := ReadTLSRecord(conn)
-		if err != nil {
-			if os.IsTimeout(err) {
-				return nil, errors.New("таймаут ACK от зеркала MESS (ТСПУ или задержка зеркала)")
-			}
-			return nil, errors.New("invalid secret or MESS mirror closed connection")
-		}
-		if !isTLS {
-			return nil, errors.New("invalid server response (non-TLS)")
-		}
-		if recType == 0x17 && len(payload) >= 40 {
-			if subtle.ConstantTimeCompare(payload[0:8], expAckTag) == 1 &&
-				subtle.ConstantTimeCompare(payload[8:40], expAckMAC) == 1 {
-				return deriveSessionSeed(serverRandom, authNonce), nil
-			}
-		}
-	}
-	return nil, errors.New("invalid secret key (ACK not received)")
-}
-
-// SendMESS2AuthAndWaitACK performs MASS 2.0 client auth with ephemeral X25519 PFS and cipher negotiation.
 func SendMESS2AuthAndWaitACK(conn net.Conn, secret string, serverRandom []byte, clientCaps byte) (*ClientHandshakeResult, error) {
 	if len(serverRandom) != 32 {
 		return nil, errors.New("MESS2: missing ServerRandom from mirror")
@@ -475,7 +500,6 @@ func SendMESS2AuthAndWaitACK(conn net.Conn, secret string, serverRandom []byte, 
 	tag := computeAuthTagV2(secret, serverRandom)
 	mac := computeAuthMACV2(secret, serverRandom, authNonce, cliPub, clientCaps)
 
-	// Layout: tag(8) | authNonce(16) | cliPub(32) | caps(1) | mac(32) | randomPad
 	payloadLen := 8 + 16 + 32 + 1 + 32 + padLen
 	rec := make([]byte, 5+payloadLen)
 	rec[0] = 0x17
@@ -509,7 +533,6 @@ func SendMESS2AuthAndWaitACK(conn net.Conn, secret string, serverRandom []byte, 
 		if !isTLS {
 			return nil, errors.New("invalid server response (non-TLS)")
 		}
-		// Layout: ackTag(8) | srvPub(32) | chosenCipher(1) | ackMAC(32) | randomPad
 		if recType == 0x17 && len(payload) >= 73 {
 			if subtle.ConstantTimeCompare(payload[0:8], expAckTag) == 1 {
 				srvPub := payload[8:40]
@@ -540,20 +563,147 @@ func SendMESS2AuthAndWaitACK(conn net.Conn, secret string, serverRandom []byte, 
 	return nil, errors.New("invalid secret key (MESS2 ACK not received)")
 }
 
-// MESSServerHandshake preserves backward compatibility for callers expecting v1 signature.
-func MESSServerHandshake(
-	client net.Conn,
-	secret string,
-	defaultFallback string,
-	allowedMirrors map[string]string,
-	dialFallback func(string) (net.Conn, error),
-) ([]byte, string, bool) {
-	res := MESSServerHandshakeV2(client, secret, defaultFallback, allowedMirrors, dialFallback, false)
-	return res.SessionSeed, res.Mirror, res.OK
+func SendMESS26AuthAndWaitACK(conn net.Conn, secret string, serverRandom []byte, clientCaps, role byte, pairID [16]byte) (*ClientHandshakeResult, error) {
+	if len(serverRandom) != 32 {
+		return nil, errors.New("MESS26: missing ServerRandom from mirror")
+	}
+
+	cliPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	cliPub := cliPriv.PublicKey().Bytes()
+
+	authNonce := make([]byte, 16)
+	if _, err := rand.Read(authNonce); err != nil {
+		return nil, err
+	}
+
+	var plainMeta [18]byte
+	plainMeta[0] = clientCaps
+	plainMeta[1] = role
+	copy(plainMeta[2:18], pairID[:])
+
+	metaMask := computeMetaMaskV26(secret, serverRandom, authNonce)
+	var encMeta [18]byte
+	for i := 0; i < 18; i++ {
+		encMeta[i] = plainMeta[i] ^ metaMask[i]
+	}
+
+	padLen := randInt(240) + 48
+	tag := computeAuthTagV26(secret, serverRandom)
+	mac := computeAuthMACV26(secret, serverRandom, authNonce, cliPub, encMeta[:])
+
+	payloadLen := 8 + 16 + 32 + 18 + 32 + padLen
+	rec := make([]byte, 5+payloadLen)
+	rec[0] = 0x17
+	rec[1] = 0x03
+	rec[2] = 0x03
+	binary.BigEndian.PutUint16(rec[3:5], uint16(payloadLen))
+	copy(rec[5:13], tag)
+	copy(rec[13:29], authNonce)
+	copy(rec[29:61], cliPub)
+	copy(rec[61:79], encMeta[:])
+	copy(rec[79:111], mac)
+	_, _ = rand.Read(rec[111:])
+
+	startAt := time.Now()
+	if _, err := conn.Write(rec); err != nil {
+		return nil, err
+	}
+
+	expAckTag := computeAckTagV26(secret, serverRandom)
+
+	_ = conn.SetReadDeadline(time.Now().Add(5000 * time.Millisecond))
+	defer conn.SetReadDeadline(time.Time{})
+
+	for i := 0; i < 24; i++ {
+		recType, payload, _, isTLS, err := ReadTLSRecord(conn)
+		if err != nil {
+			if os.IsTimeout(err) {
+				return nil, errors.New("таймаут ACK от зеркала MESS 2.6 (ТСПУ или задержка зеркала)")
+			}
+			return nil, errors.New("invalid secret, outdated server (<v2.6), or MESS mirror closed connection")
+		}
+		if !isTLS {
+			return nil, errors.New("invalid server response (non-TLS)")
+		}
+		if recType == 0x17 && len(payload) >= 73 {
+			if subtle.ConstantTimeCompare(payload[0:8], expAckTag) == 1 {
+				srvPub := payload[8:40]
+				encCipher := payload[40]
+				expAckMAC := computeAckMACV26(secret, serverRandom, authNonce, cliPub, srvPub, encCipher)
+				if subtle.ConstantTimeCompare(payload[41:73], expAckMAC) == 1 {
+					rtt := time.Since(startAt)
+					chosenCipher := encCipher ^ computeAckMaskV26(secret, serverRandom, authNonce, srvPub)
+					if chosenCipher != CipherAES128GCM && chosenCipher != CipherChaCha20Poly1305 {
+						return nil, errors.New("MESS26: unsupported cipher selected")
+					}
+					remotePub, perr := ecdh.X25519().NewPublicKey(srvPub)
+					if perr != nil {
+						return nil, errors.New("MESS26: invalid server X25519 public key")
+					}
+					shared, eerr := cliPriv.ECDH(remotePub)
+					if eerr != nil {
+						return nil, errors.New("MESS26: X25519 key agreement failed")
+					}
+					seed := deriveSessionSeedV26(shared, serverRandom, authNonce, cliPub, srvPub, chosenCipher, role, pairID)
+					return &ClientHandshakeResult{
+						SessionSeed: seed,
+						ProtoVer:    ProtoV26,
+						Cipher:      chosenCipher,
+						RTT:         rtt,
+					}, nil
+				}
+			}
+		}
+	}
+	return nil, errors.New("invalid secret key (MESS 2.6 ACK not received)")
 }
 
-// MESSServerHandshakeV2 accepts both MASS 2.0 (X25519 PFS) and legacy MASS 1.1 clients
-// while strictly capping unauthenticated proxy traffic to decoy mirrors.
+func readFirstClientPacket(conn net.Conn, hardDeadline time.Time) (recType byte, payload []byte, raw []byte, isTLS bool, err error) {
+	var peek [5]byte
+	n, err := conn.Read(peek[:])
+	if n == 0 {
+		return 0, nil, nil, false, err
+	}
+	if peek[0] < 0x14 || peek[0] > 0x17 {
+		return peek[0], nil, append([]byte(nil), peek[:n]...), false, nil
+	}
+	if n < 5 {
+		shortDL := time.Now().Add(350 * time.Millisecond)
+		if shortDL.After(hardDeadline) {
+			shortDL = hardDeadline
+		}
+		_ = conn.SetReadDeadline(shortDL)
+		m, rerr := io.ReadFull(conn, peek[n:5])
+		_ = conn.SetReadDeadline(hardDeadline)
+		n += m
+		if rerr != nil {
+			if os.IsTimeout(rerr) {
+				return peek[0], nil, append([]byte(nil), peek[:n]...), false, nil
+			}
+			return peek[0], nil, append([]byte(nil), peek[:n]...), false, rerr
+		}
+	}
+	if peek[1] != 0x03 {
+		return peek[0], nil, append([]byte(nil), peek[:5]...), false, nil
+	}
+	recLen := int(binary.BigEndian.Uint16(peek[3:5]))
+	if recLen > 18432 {
+		return peek[0], nil, append([]byte(nil), peek[:5]...), false, errors.New("mess: tls record too large")
+	}
+	raw = make([]byte, 5+recLen)
+	copy(raw[:5], peek[:5])
+	if recLen > 0 {
+		rn, rerr := io.ReadFull(conn, raw[5:])
+		if rerr != nil {
+			return peek[0], nil, raw[:5+rn], true, rerr
+		}
+	}
+	return peek[0], raw[5:], raw, true, nil
+}
+
 func MESSServerHandshakeV2(
 	client net.Conn,
 	secret string,
@@ -564,22 +714,27 @@ func MESSServerHandshakeV2(
 ) ServerHandshakeResult {
 	hardDeadline := time.Now().Add(maxUnauthDuration)
 	_ = client.SetDeadline(hardDeadline)
+	_ = client.SetReadDeadline(time.Now().Add(10 * time.Second))
 
-	firstType, _, firstRaw, firstIsTLS, err := ReadTLSRecord(client)
+	firstType, _, firstRaw, firstIsTLS, err := readFirstClientPacket(client, hardDeadline)
 	if err != nil {
 		if len(firstRaw) > 0 && err != io.EOF {
 			log.Printf("[MESS] Обрыв %s на первом пакете: %v", client.RemoteAddr(), err)
 		}
 		return ServerHandshakeResult{}
 	}
+	_ = client.SetDeadline(hardDeadline)
 
 	targetMirror := defaultFallback
 	sni := ""
 	if firstIsTLS && firstType == 0x16 {
 		sni = ExtractClientHelloSNI(firstRaw)
-		if sni != "" && allowedMirrors != nil {
+		if sni != "" && len(allowedMirrors) > 0 {
 			if mapped, ok := allowedMirrors[sni]; ok {
 				targetMirror = mapped
+			} else {
+				_, _ = client.Write([]byte{0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x70})
+				return ServerHandshakeResult{}
 			}
 		}
 	}
@@ -596,15 +751,21 @@ func MESSServerHandshakeV2(
 		return ServerHandshakeResult{}
 	}
 
-	if !firstIsTLS {
+	hasSessionTag := firstIsTLS && firstType == 0x16 && VerifyClientHelloSessionID(firstRaw, secret)
+	if !firstIsTLS || (firstType == 0x16 && len(firstRaw) >= 76 && !hasSessionTag) {
 		done := make(chan struct{}, 1)
 		go func() {
 			_, _ = io.Copy(client, io.LimitReader(decoy, maxUnauthProxyBytes))
 			done <- struct{}{}
 		}()
 		_, _ = io.Copy(decoy, io.LimitReader(client, maxUnauthProxyBytes))
-		_ = decoy.Close()
+		if cw, ok := decoy.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = decoy.Close()
+		}
 		<-done
+		_ = decoy.Close()
 		return ServerHandshakeResult{}
 	}
 
@@ -696,6 +857,14 @@ func MESSServerHandshakeV2(
 			if len(raw) > 0 {
 				_, _ = decoy.Write(raw)
 			}
+			if errors.Is(err, io.EOF) {
+				if cw, ok := decoy.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+					<-s2cDone
+					_ = decoy.Close()
+					return ServerHandshakeResult{}
+				}
+			}
 			_ = decoy.Close()
 			<-s2cDone
 			return ServerHandshakeResult{}
@@ -717,7 +886,66 @@ func MESSServerHandshakeV2(
 			srMu.Unlock()
 
 			if len(sr) == 32 {
-				// 1) Try MASS 2.0 (X25519 PFS)
+				if len(payload) >= 106 {
+					expTag26 := computeAuthTagV26(secret, sr)
+					if subtle.ConstantTimeCompare(payload[0:8], expTag26) == 1 {
+						authNonce := payload[8:24]
+						cliPub := payload[24:56]
+						encMeta := payload[56:74]
+						expMAC26 := computeAuthMACV26(secret, sr, authNonce, cliPub, encMeta)
+						if subtle.ConstantTimeCompare(payload[74:106], expMAC26) == 1 {
+							metaMask := computeMetaMaskV26(secret, sr, authNonce)
+							clientCaps := encMeta[0] ^ metaMask[0]
+							role := encMeta[1] ^ metaMask[1]
+							var pairID [16]byte
+							for i := 0; i < 16; i++ {
+								pairID[i] = encMeta[2+i] ^ metaMask[2+i]
+							}
+							remotePub, perr := ecdh.X25519().NewPublicKey(cliPub)
+							srvPriv, kerr := ecdh.X25519().GenerateKey(rand.Reader)
+							if perr == nil && kerr == nil {
+								shared, eerr := srvPriv.ECDH(remotePub)
+								if eerr == nil {
+									stopDecoy()
+									srvPub := srvPriv.PublicKey().Bytes()
+									chosenCipher := CipherChaCha20Poly1305
+									if (clientCaps&CapAESGCM) != 0 && serverSupportsAES {
+										chosenCipher = CipherAES128GCM
+									}
+									encCipher := chosenCipher ^ computeAckMaskV26(secret, sr, authNonce, srvPub)
+
+									padLen := randInt(220) + 48
+									ackLen := 8 + 32 + 1 + 32 + padLen
+									ackRec := make([]byte, 5+ackLen)
+									ackRec[0] = 0x17
+									ackRec[1] = 0x03
+									ackRec[2] = 0x03
+									binary.BigEndian.PutUint16(ackRec[3:5], uint16(ackLen))
+									copy(ackRec[5:13], computeAckTagV26(secret, sr))
+									copy(ackRec[13:45], srvPub)
+									ackRec[45] = encCipher
+									copy(ackRec[46:78], computeAckMACV26(secret, sr, authNonce, cliPub, srvPub, encCipher))
+									_, _ = rand.Read(ackRec[78:])
+
+									if _, werr := client.Write(ackRec); werr != nil {
+										return ServerHandshakeResult{}
+									}
+									return ServerHandshakeResult{
+										SessionSeed: deriveSessionSeedV26(shared, sr, authNonce, cliPub, srvPub, chosenCipher, role, pairID),
+										Mirror:      targetMirror,
+										ProtoVer:    ProtoV26,
+										Cipher:      chosenCipher,
+										Role:        role,
+										PairID:      pairID,
+										HasMeta:     true,
+										OK:          true,
+									}
+								}
+							}
+						}
+					}
+				}
+
 				if len(payload) >= 89 {
 					expTag2 := computeAuthTagV2(secret, sr)
 					if subtle.ConstantTimeCompare(payload[0:8], expTag2) == 1 {
@@ -767,39 +995,6 @@ func MESSServerHandshakeV2(
 					}
 				}
 
-				// 2) Fallback: legacy MASS 1.1
-				if len(payload) >= 56 {
-					expTag := computeAuthTag(secret, sr)
-					if subtle.ConstantTimeCompare(payload[0:8], expTag) == 1 {
-						authNonce := payload[8:24]
-						expMAC := computeAuthMAC(secret, sr, authNonce)
-						if subtle.ConstantTimeCompare(payload[24:56], expMAC) == 1 {
-							stopDecoy()
-
-							padLen := randInt(220) + 32
-							ackLen := 8 + 32 + padLen
-							ackRec := make([]byte, 5+ackLen)
-							ackRec[0] = 0x17
-							ackRec[1] = 0x03
-							ackRec[2] = 0x03
-							binary.BigEndian.PutUint16(ackRec[3:5], uint16(ackLen))
-							copy(ackRec[5:13], computeAckTag(secret, sr))
-							copy(ackRec[13:45], computeAckMAC(secret, sr, authNonce))
-							_, _ = rand.Read(ackRec[45:])
-
-							if _, werr := client.Write(ackRec); werr != nil {
-								return ServerHandshakeResult{}
-							}
-							return ServerHandshakeResult{
-								SessionSeed: deriveSessionSeed(sr, authNonce),
-								Mirror:      targetMirror,
-								ProtoVer:    ProtoV1,
-								Cipher:      CipherChaCha20Poly1305,
-								OK:          true,
-							}
-						}
-					}
-				}
 			}
 		}
 

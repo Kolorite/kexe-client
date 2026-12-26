@@ -16,8 +16,6 @@ var (
 	procNotifyAddrChange = modIPHlpWatch.NewProc("NotifyAddrChange")
 )
 
-// startWindowsNetWatcher monitors physical NIC changes (e.g., Wi-Fi <-> Ethernet/modem)
-// while ignoring virtual MASS-TUN adapter creation events.
 func startWindowsNetWatcher(app *kexecore.App) {
 	if procNotifyAddrChange.Find() != nil {
 		return
@@ -32,7 +30,6 @@ func startWindowsNetWatcher(app *kexecore.App) {
 				time.Sleep(5 * time.Second)
 				continue
 			}
-			// Debounce rapid interface state transitions.
 			time.Sleep(1500 * time.Millisecond)
 
 			idx, ip, err := tunengine.FindPhysicalInterface()

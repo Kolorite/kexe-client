@@ -87,7 +87,7 @@ class KexeTileService : TileService() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             tile.subtitle = when {
                 busy -> "..."
-                active -> "MASS 2.5 Asymmetric"
+                active -> "MASS 2.7"
                 else -> if (KexeBridge.systemLang() == "ru") "Отключено" else "Off"
             }
         }

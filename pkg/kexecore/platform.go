@@ -3,8 +3,8 @@ package kexecore
 import "net"
 
 const (
-	Version         = "1.4.0"
-	ProtocolVersion = "2.5"
+	Version         = "1.5.0"
+	ProtocolVersion = "2.7"
 	PoolSize        = 2
 )
 

@@ -19,7 +19,6 @@ import (
 
 const Version = "1.1.0"
 
-// Shared multi-tenant CDNs must never be zone-collapsed by LVES+.
 var sharedCDNDomains = map[string]bool{
 	"cloudfront.net":        true,
 	"akamaized.net":         true,
@@ -124,6 +123,7 @@ type Router struct {
 	directRules   ruleSet
 	vpnRules      ruleSet
 	lvesPlus      bool
+	fingerprint   string
 	onLog         LogCallback
 	mu            sync.RWMutex
 	cache         map[string]cacheEntry
@@ -196,6 +196,34 @@ func (r *Router) SetLogger(fn LogCallback) {
 	r.mu.Lock()
 	r.onLog = fn
 	r.mu.Unlock()
+}
+
+func (r *Router) SetFingerprint(fp string) {
+	r.mu.Lock()
+	r.fingerprint = strings.ToLower(strings.TrimSpace(fp))
+	r.mu.Unlock()
+}
+
+func probeSpecHTTP1(fp string) (utls.ClientHelloSpec, string, error) {
+	id := utls.HelloFirefox_Auto
+	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0"
+	if fp == "chrome" {
+		id = utls.HelloChrome_Auto
+		ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+	}
+	spec, err := utls.UTLSIdToSpec(id)
+	if err != nil {
+		spec, err = utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+		if err != nil {
+			return spec, ua, err
+		}
+	}
+	for _, ext := range spec.Extensions {
+		if alpn, ok := ext.(*utls.ALPNExtension); ok {
+			alpn.AlpnProtocols = []string{"http/1.1"}
+		}
+	}
+	return spec, ua, nil
 }
 
 func (r *Router) UpdateRules(forceDirect, forceVPN []string, lvesPlus bool) {
@@ -273,7 +301,6 @@ func (r *Router) normalizeHost(host string) (string, bool) {
 	return host, false
 }
 
-// DecideUDP routes UDP flows without TCP probing and bypasses Windows Teredo (3544).
 func (r *Router) DecideUDP(target string) (bool, string) {
 	rawHost, port, err := net.SplitHostPort(target)
 	if err != nil {
@@ -377,7 +404,6 @@ func (r *Router) Decide(target string) (bool, string) {
 		return false, "LVES+ ZONE"
 	}
 
-	// Coalesce concurrent probes for the same target.
 	r.mu.Lock()
 	if ent, ok := r.cache[cacheKey]; ok && time.Now().Before(ent.expiresAt) {
 		r.mu.Unlock()
@@ -520,14 +546,12 @@ func parseHTTPMeta(headerBlock []byte) (statusCode int, contentLen int, hasConte
 	return
 }
 
-// probeTargetDeep uses direct DNS + Chrome uTLS to accurately detect blocks/16KB throttling without false WAF 403s.
 func (r *Router) probeTargetDeep(host, port string) probeOutcome {
 	dialHost := host
 	isDomain := net.ParseIP(host) == nil
 	if isDomain && r.dns != nil {
 		if resolved := r.dns.ResolveDirectIP(host); resolved != "" {
 			if rip := net.ParseIP(resolved); rip != nil && (rip.IsLoopback() || rip.IsPrivate() || rip.IsUnspecified()) {
-				// ISP DNS hijacked a public domain to localhost/private sinkhole.
 				return probeBlocked
 			}
 			dialHost = resolved
@@ -536,6 +560,7 @@ func (r *Router) probeTargetDeep(host, port string) probeOutcome {
 
 	r.mu.RLock()
 	dialer := r.directDialer
+	fp := r.fingerprint
 	r.mu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
@@ -550,30 +575,48 @@ func (r *Router) probeTargetDeep(host, port string) probeOutcome {
 	}
 	defer rawConn.Close()
 
-	if port != "443" {
+	if port != "443" && port != "80" {
 		return probeOK
 	}
 
-	_ = rawConn.SetDeadline(time.Now().Add(1400 * time.Millisecond))
-	uConn := utls.UClient(rawConn, &utls.Config{
-		ServerName:         host,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"http/1.1"},
-	}, utls.HelloChrome_Auto)
-	if err := uConn.Handshake(); err != nil {
-		if isTimeoutErr(err) {
-			return probeTimeout
+	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0"
+	var probeConn net.Conn = rawConn
+	if port == "443" {
+		_ = rawConn.SetDeadline(time.Now().Add(1400 * time.Millisecond))
+		spec, pickedUA, specErr := probeSpecHTTP1(fp)
+		ua = pickedUA
+		var uConn *utls.UConn
+		if specErr == nil {
+			uConn = utls.UClient(rawConn, &utls.Config{
+				ServerName:         host,
+				InsecureSkipVerify: !isDomain,
+			}, utls.HelloCustom)
+			if err := uConn.ApplyPreset(&spec); err != nil {
+				return probeBlocked
+			}
+		} else {
+			uConn = utls.UClient(rawConn, &utls.Config{
+				ServerName:         host,
+				InsecureSkipVerify: !isDomain,
+				NextProtos:         []string{"http/1.1"},
+			}, utls.HelloGolang)
 		}
-		return probeBlocked
+		if err := uConn.Handshake(); err != nil {
+			if isTimeoutErr(err) {
+				return probeTimeout
+			}
+			return probeBlocked
+		}
+		probeConn = uConn
 	}
 
 	_ = rawConn.SetDeadline(time.Now().Add(2000 * time.Millisecond))
 
 	req := fmt.Sprintf(
-		"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
-		host,
+		"GET / HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nAccept-Language: en-US,en;q=0.9\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+		host, ua,
 	)
-	if _, err := uConn.Write([]byte(req)); err != nil {
+	if _, err := probeConn.Write([]byte(req)); err != nil {
 		if isTimeoutErr(err) {
 			return probeTimeout
 		}
@@ -590,7 +633,7 @@ func (r *Router) probeTargetDeep(host, port string) probeOutcome {
 	isChunked := false
 
 	for len(acc) < 20480 {
-		n, readErr := uConn.Read(buf)
+		n, readErr := probeConn.Read(buf)
 		if n > 0 {
 			acc = append(acc, buf[:n]...)
 			if !parsedHdr {

@@ -43,7 +43,6 @@ class KexeVpnService : VpnService() {
 
         ensureNotificationChannel()
 
-        // System Always-on VPN start (no ACTION_START extra from Go core)
         if (intent?.action != ACTION_START) {
             startForegroundCompat(buildNotification(false))
             Thread {
@@ -66,7 +65,7 @@ class KexeVpnService : VpnService() {
 
         try {
             val builder = Builder()
-                .setSession("KEXE MASS 2.5 Asymmetric")
+                .setSession("KEXE MASS 2.7")
                 .setMtu(1500)
                 .addAddress("10.88.0.2", 24)
                 .addRoute("0.0.0.0", 0)
@@ -296,7 +295,7 @@ class KexeVpnService : VpnService() {
             Notification.Builder(this)
         }
 
-        val text = if (active) "MASS 2.5 Asymmetric активен · TUN" else "MASS 2.5 Asymmetric"
+        val text = if (active) "MASS 2.7 активен · TUN" else "MASS 2.7"
         return builder
             .setContentTitle("KEXE")
             .setContentText(text)

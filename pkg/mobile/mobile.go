@@ -16,7 +16,6 @@ import (
 	"kexe-client/pkg/tunengine"
 )
 
-// PlatformBridge is implemented in Kotlin and passed to Start.
 type PlatformBridge interface {
 	ProtectSocket(fd int32) bool
 	StartVPN(excludedAppsCSV string, splitMode string) (int32, error)
